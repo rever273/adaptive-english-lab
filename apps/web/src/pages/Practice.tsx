@@ -3,7 +3,7 @@ import { PauseOverlay, useAutoPause } from "../components/Pause";
 import { MyThoughts } from "../components/MyThoughts.js";
 import type { Dashboard, FeedbackResponse, RevealResponse, SessionSnapshot, SessionSummary } from "@english-lab/contracts";
 import { MAX_LESSON_PLAYS } from "@english-lab/contracts";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import * as api from "../api";
 import { ApiRequestError } from "../api";
 import { WordImage } from "../components/WordImage";
@@ -31,6 +31,13 @@ function tabId(): string {
     return crypto.randomUUID();
   }
 }
+
+const LEASE_HELD_MESSAGE = "This session is open in another tab, or a closed tab still holds it for up to 90 seconds. This tab continues by itself as soon as the session is free.";
+/** how often the screen asks whether the local AI has judged an answer (the AI usually needs a second or two) */
+const AI_CHECK_POLL_MS = 400;
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+/** an answer the code could not judge and the local AI has not judged yet */
+const undecided = (f: FeedbackResponse) => f.state === "pending" && !f.aiChecked && !f.unresolved && (f.verdict === "pending" || f.verdict === "ambiguous");
 
 type View =
   | { kind: "loading" }
@@ -136,7 +143,7 @@ export function Practice({ category = "grammar", onExit, onNavigate, dailyStart 
         await api.takeLease(sessionId, tab.current);
         if (!stopped) setReadOnly(null);
       } catch (e) {
-        if (!stopped && e instanceof ApiRequestError && e.code === "LEASE_HELD") setReadOnly("This session is open in another tab, or a closed tab still holds it for up to 90 seconds. This tab continues by itself as soon as the session is free.");
+        if (!stopped && e instanceof ApiRequestError && e.code === "LEASE_HELD") setReadOnly(LEASE_HELD_MESSAGE);
       }
     };
     void beat();
@@ -155,9 +162,9 @@ export function Practice({ category = "grammar", onExit, onNavigate, dailyStart 
   const completionSoundSession = useRef<string | null>(null);
 
   // a new task never inherits the previous task's voice draft
+  const clearVoice = useEffectEvent(() => voice.clear());
   useEffect(() => {
-    voice.clear();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    clearVoice();
   }, [openSlotId]);
 
   // reveal the current slot (idempotent: a reload shows the same prompt and exposes nothing new)
@@ -174,7 +181,7 @@ export function Practice({ category = "grammar", onExit, onNavigate, dailyStart 
         if (!cancelled) setSlotUi({ ...emptySlot, reveal, feedback, hint: reveal.lastHint ?? null });
       } catch (e) {
         if (cancelled) return;
-        if (e instanceof ApiRequestError && (e.code === "LEASE_REQUIRED" || e.code === "LEASE_HELD")) setReadOnly("This session is open in another tab, or a closed tab still holds it for up to 90 seconds. This tab continues by itself as soon as the session is free.");
+        if (e instanceof ApiRequestError && (e.code === "LEASE_REQUIRED" || e.code === "LEASE_HELD")) setReadOnly(LEASE_HELD_MESSAGE);
         else if (e instanceof ApiRequestError && e.code === "CONTENT_SHORTAGE") setSlotUi({ ...emptySlot, error: "This exercise is no longer available and no replacement was found. You can skip it or finish the session." });
         else setSlotUi({ ...emptySlot, error: errorText(e) });
       }
@@ -188,10 +195,12 @@ export function Practice({ category = "grammar", onExit, onNavigate, dailyStart 
   // while the exercise BEFORE a voice one is on screen (or at the start, if the first one is), so the microphone is ready the moment it is pressed.
   const voiceUsable = category === "grammar" && view.kind === "session" && view.session.purpose === "practice" && stt.ready;
   const slotList = view.kind === "session" ? view.session.slots : null;
+  const preloadVoice = useEffectEvent(() => {
+    if (slotList && shouldPreloadSpeech(slotList, slotList.findIndex((s) => s.slotId === openSlotId))) voice.prepare();
+  });
   useEffect(() => {
-    if (!voiceUsable || readOnly || !slotList) return;
-    if (shouldPreloadSpeech(slotList, slotList.findIndex((s) => s.slotId === openSlotId))) voice.prepare();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (!voiceUsable || readOnly) return;
+    preloadVoice();
   }, [voiceUsable, readOnly, openSlotId, sessionId]);
 
   // T3a: once no exercise is left where the microphone could be used (or voice is not available at all) and an answer exists, the speech model is
@@ -275,14 +284,16 @@ export function Practice({ category = "grammar", onExit, onNavigate, dailyStart 
     try {
       await api.submitAttempt({ slotId: slotUi.reveal.slotId, submissionId: submission.id, ...(submission.idk ? { idk: true } : { answer: submission.answer, transcriptId: submission.transcriptId }) });
       const slotId = slotUi.reveal.slotId;
-      let feedback = await api.fetchFeedback(sessionId, slotId);
-      await refresh();
+      // the verdict and the new progress are independent reads: fetch them together
+      const [first, snapshot] = await Promise.all([api.fetchFeedback(sessionId, slotId), api.fetchSession(sessionId)]);
+      let feedback = first;
+      setView({ kind: "session", session: snapshot });
       // an answer the code could not judge goes to the local AI at once (speech runs in the cloud, so the card is free): wait for its verdict here
-      const undecided = (f: FeedbackResponse) => f.state === "pending" && !f.aiChecked && !f.unresolved && (f.verdict === "pending" || f.verdict === "ambiguous");
       if (undecided(feedback)) {
         setSlotUi((u) => ({ ...u, pendingSubmission: null, checking: true }));
-        for (let i = 0; i < AI_CHECK_WAIT_S && undecided(feedback); i++) {
-          await new Promise((r) => setTimeout(r, 1000));
+        const deadline = Date.now() + AI_CHECK_WAIT_S * 1000;
+        while (undecided(feedback) && Date.now() < deadline && activeSlot.current === slotId) {
+          await sleep(AI_CHECK_POLL_MS);
           feedback = await api.fetchFeedback(sessionId, slotId);
         }
       }
@@ -315,18 +326,6 @@ export function Practice({ category = "grammar", onExit, onNavigate, dailyStart 
     } catch (e) {
       if (type === "vocabulary_translation" && e instanceof ApiRequestError && e.code === "TRANSLATION_UNAVAILABLE") setSlotUi((u) => ({ ...u, busy: false, translation: "Translation unavailable for this exercise." }));
       else setSlotUi((u) => ({ ...u, busy: false, error: errorText(e) }));
-    }
-  }
-
-  async function showAnswerAndContinue() {
-    if (!sessionId || !slotUi.reveal) return;
-    setSlotUi((u) => ({ ...u, busy: true, error: null }));
-    try {
-      await api.sendEvent(sessionId, slotUi.reveal.slotId, "reveal_answer");
-      const feedback = await api.fetchFeedback(sessionId, slotUi.reveal.slotId);
-      setSlotUi((u) => ({ ...u, busy: false, feedback }));
-    } catch (e) {
-      setSlotUi((u) => ({ ...u, busy: false, error: errorText(e) }));
     }
   }
 
@@ -366,12 +365,14 @@ export function Practice({ category = "grammar", onExit, onNavigate, dailyStart 
   // every task closed: go straight to the results (nothing is left to choose on that screen)
   const everyTaskClosed = view.kind === "session" && view.session.progress.total > 0 && view.session.progress.closed === view.session.progress.total;
   const autoFinished = useRef<string | null>(null);
-  useEffect(() => {
-    if (view.kind !== "session" || !everyTaskClosed || autoFinished.current === view.session.sessionId) return;
+  const finishClosedSession = useEffectEvent(() => {
+    if (view.kind !== "session" || autoFinished.current === view.session.sessionId) return;
     autoFinished.current = view.session.sessionId;
     if (category === "vocabulary" && view.session.purpose === "practice") void openMatchGame(view.session.sessionId);
     else void finish("completed");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  });
+  useEffect(() => {
+    if (everyTaskClosed) finishClosedSession();
   }, [everyTaskClosed, sessionId]);
 
   // after an answer: Enter goes on, T tries again (only when the answer was wrong); never while typing, never on a focused button
@@ -384,11 +385,11 @@ export function Practice({ category = "grammar", onExit, onNavigate, dailyStart 
   const [stay, setStay] = useState<string | null>(null);
   const autoPending = slotUi.feedback !== null && !slotUi.busy && !slotUi.error && stay !== slotUi.feedback.slotId && shouldAutoAdvance(slotUi.feedback, { hintUsed: slotUi.hint !== null, vocabulary: category === "vocabulary" });
   const autoSlotId = autoPending ? slotUi.feedback!.slotId : null;
+  const advance = useEffectEvent(() => void act("continue"));
   useEffect(() => {
     if (!autoSlotId) return;
-    const timer = window.setTimeout(() => void act("continue"), AUTO_ADVANCE_MS);
+    const timer = window.setTimeout(advance, AUTO_ADVANCE_MS);
     return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoSlotId]);
   useKeys((e) => {
     if (e.key === "Escape" && autoSlotId) setStay(autoSlotId);
@@ -423,7 +424,7 @@ export function Practice({ category = "grammar", onExit, onNavigate, dailyStart 
   }
 
   const session = view.session;
-  const allClosed =session.progress.closed === session.progress.total;
+  const allClosed = session.progress.closed === session.progress.total;
   const answered = slotUi.feedback !== null;
   const repeatInfo = slotUi.reveal ? session.slots.find((x) => x.slotId === slotUi.reveal!.slotId)?.repeat : undefined;
 
@@ -503,7 +504,7 @@ export function Practice({ category = "grammar", onExit, onNavigate, dailyStart 
             onIdk={() => void submit(undefined, true)}
             onSkip={() => void act("skip")}
             onHint={() => void act(category === "vocabulary" ? "vocabulary_letters" : "hint")}
-            onShowAnswer={() => void showAnswerAndContinue()}
+            onShowAnswer={() => void act("reveal_answer")}
           />
           {slotUi.checking && <p className="notice notice-info small" role="status" data-testid="ai-checking"><i className="pi pi-spin pi-spinner" aria-hidden="true" /> Checking your answer…</p>}
           {slotUi.feedback && <><DailyGoalCheck mode={category} trigger={slotUi.feedback} /><FeedbackPanel feedback={slotUi.feedback} sessionId={sessionId} skill={category === "vocabulary" ? null : slotUi.reveal.skill} busy={slotUi.busy} onTryAgain={tryAgain} onContinue={goOn} autoAdvance={autoPending} onStay={() => setStay(slotUi.feedback!.slotId)} /></>}

@@ -57,9 +57,9 @@ interface Engine {
   bestCharStreak: number;
 }
 
-export function KeyChips({ keys, targetCpm, numbered = false }: { keys: TypingKeyState[]; targetCpm: number; numbered?: boolean }) {
+export function KeyChips({ keys, targetCpm, numbered = true }: { keys: TypingKeyState[]; targetCpm: number; numbered?: boolean }) {
   return (
-    <div className="keys-chips" aria-label="Keys in the order they open">
+    <div className={`keys-chips${numbered ? " keys-chips-row" : ""}`} style={{ "--n": keys.length } as CSSProperties} aria-label="Keys in the order they open">
       {keys.map((k, idx) => {
         // readiness = best speed against the target and recent accuracy together; 1 = the key has reached the target
         const c = k.readiness;
@@ -74,7 +74,7 @@ export function KeyChips({ keys, targetCpm, numbered = false }: { keys: TypingKe
         const hue = Math.round(Math.min(1, Math.max(0, (c - 0.5) / 0.5)) * 120);
         const style = k.included ? ({ "--fill": `${fill}%`, "--hue": hue } as CSSProperties) : undefined;
         const chip = (
-          <span className={`keys-chip${k.included ? "" : " off"}${k.focused ? " focused" : ""}`} style={style} title={title}>
+          <span className={`keys-chip keys-heat-key${k.included ? "" : " off"}${k.focused ? " focused" : ""}`} style={style} title={title}>
             {k.letter}
           </span>
         );

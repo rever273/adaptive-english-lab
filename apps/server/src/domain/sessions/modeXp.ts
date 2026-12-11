@@ -22,9 +22,9 @@ export type ModeXpSource = "grammarCloze" | "wordLesson" | "conversation" | "con
 const TRACK: Record<ModeXpSource, "grammar" | "vocabulary" | "conversation"> = { grammarCloze: "grammar", wordLesson: "vocabulary", conversation: "conversation", contextLoop: "vocabulary", vocabTyping: "vocabulary" };
 
 /** Appends one XP row in the caller's transaction. A second call for the same source is ignored, so a retry never pays twice. */
-export function awardModeXp(db: Db, input: { id: string; source: ModeXpSource; sourceId: string; amount: number; at: string }): void {
+export function awardModeXp(db: Db, input: { id: string; source: ModeXpSource; sourceId: string; amount: number; at: string; ruleVersion?: string }): void {
   db.prepare("INSERT INTO mode_xp_events(id, track, source, source_id, amount, rule_version, created_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(source, source_id) DO NOTHING")
-    .run(input.id, TRACK[input.source], input.source, input.sourceId, input.amount, MODE_XP_RULE_VERSION, input.at);
+    .run(input.id, TRACK[input.source], input.source, input.sourceId, input.amount, input.ruleVersion ?? MODE_XP_RULE_VERSION, input.at);
 }
 
 export function modeXpTotal(db: Db, track: "grammar" | "vocabulary" | "conversation"): number {

@@ -9,6 +9,16 @@ import { WordTable } from "../components/WordPicker";
 import { VocabularyExpressions } from "./VocabularyExpressions";
 import { Kbd, isTextField, useKeys } from "../components/hotkeys";
 
+/** the value after it has stopped changing for `ms` (search as you type without a request per keystroke) */
+function useDebounced<T>(value: T, ms: number): T {
+  const [settled, setSettled] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setSettled(value), ms);
+    return () => clearTimeout(timer);
+  }, [value, ms]);
+  return settled;
+}
+
 const POS = ["noun", "verb", "adjective", "adverb", "preposition", "conjunction", "pronoun", "determiner", "phrase", "phrasal verb", "idiom", "other"];
 const LEVEL_NAME: Record<string, string> = { A1: "beginner", A2: "elementary", B1: "intermediate", B2: "upper intermediate", C1: "advanced", C2: "proficient" };
 /** the six CEFR levels as six blocks: A1 fills one, C2 fills all six; the blocks run from green to red */
@@ -410,10 +420,11 @@ export function Vocabulary({ onNavigate, dailyStart = false, wordLessonFocus = f
     if (!practice.activeSessionId && practice.available > 0) void start(practice.shortage ? practice.available : undefined);
   }, [dailyStart, practice]);
 
+  const query = useDebounced(q.trim(), 250);
   const load = useCallback(async () => {
     try {
       const generation = ++loadGeneration.current;
-      const r = await fetchVocabulary(q, { limit: visibleCount, notLearned });
+      const r = await fetchVocabulary(query, { limit: visibleCount, notLearned });
       if (generation !== loadGeneration.current) return;
       setMatchingTotal(r.total);
       setWords(r.words);
@@ -421,12 +432,22 @@ export function Vocabulary({ onNavigate, dailyStart = false, wordLessonFocus = f
     } catch (e) {
       setError(e instanceof ApiRequestError ? e.message : "Cannot load the vocabulary.");
     }
-  }, [q, visibleCount, notLearned]);
+  }, [query, visibleCount, notLearned]);
+  // The table is only read while it is on screen: a practice session, a lesson or the Context Loop never pays for it.
+  // It reloads when the window gets focus again, and every few seconds only while the local AI is still writing drafts for the words shown.
+  const onDictionary = !practising && !lesson && !looping && part === "words";
+  const waitingForAi = words?.some((w) => w.aiPending) ?? false;
   useEffect(() => {
-    void load();
-    const t = setInterval(() => void load(), 6000); // picks up AI drafts as they arrive
-    return () => clearInterval(t);
-  }, [load]);
+    if (onDictionary) void load();
+  }, [load, onDictionary]);
+  useEffect(() => {
+    if (!onDictionary) return;
+    const refresh = () => { if (document.visibilityState === "visible") void load(); };
+    window.addEventListener("focus", refresh);
+    const timer = waitingForAi ? window.setInterval(refresh, 6000) : undefined;
+    return () => { window.removeEventListener("focus", refresh); window.clearInterval(timer); };
+  }, [load, onDictionary, waitingForAi]);
+  const reload = useCallback(() => void load(), [load]);
   useEffect(() => {
     try {
       localStorage.setItem("vocab.notLearned", notLearned ? "1" : "0");
@@ -447,7 +468,7 @@ export function Vocabulary({ onNavigate, dailyStart = false, wordLessonFocus = f
   };
 
   const shown = (words ?? []).filter((w) => !notLearned || !w.learned);
-  useEffect(() => { setVisibleCount(50); }, [q, notLearned]);
+  useEffect(() => { setVisibleCount(50); }, [query, notLearned]);
   useEffect(() => {
     const el = moreRef.current;
     if (!el || shown.length < visibleCount || shown.length >= matchingTotal) return;
@@ -494,9 +515,8 @@ export function Vocabulary({ onNavigate, dailyStart = false, wordLessonFocus = f
         category="vocabulary"
         onDailyDone={onDailyDone}
         onExit={() => {
-          setPractising(false);
+          setPractising(false); // the table reloads by itself once it is on screen again
           void loadPractice();
-          void load();
         }}
         onNavigate={(pg) => onNavigate?.(pg)}
       />
@@ -561,7 +581,7 @@ export function Vocabulary({ onNavigate, dailyStart = false, wordLessonFocus = f
                 <th className="narrow" title="Times you were actually shown the word">Seen</th>
               </tr>
             </thead>
-            <tbody>{shown.slice(0, visibleCount).map((w) => <Row key={`${w.id}:${w.userRevision}:${w.translation.text}`} w={w} onChanged={() => void load()} />)}</tbody>
+            <tbody>{shown.slice(0, visibleCount).map((w) => <Row key={`${w.id}:${w.userRevision}:${w.translation.text}`} w={w} onChanged={reload} />)}</tbody>
           </table>
           {shown.length < matchingTotal && <div ref={moreRef} role="status" className="small muted">Loading more words...</div>}
         </div>

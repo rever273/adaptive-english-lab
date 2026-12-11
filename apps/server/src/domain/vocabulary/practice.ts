@@ -3,7 +3,7 @@ import { VocabularyPracticeMetadataSchema, vocabularyFocusEnabled, vocabularyNew
 import type { Db } from "../../db/open.js";
 import { ApiError } from "../../errors.js";
 import { localDateIn } from "../attempts/canonical.js";
-import { loadBlockedFingerprints } from "../sessions/bank.js";
+import { cachedByContent, loadBlockedFingerprints } from "../sessions/bank.js";
 import { loadPlan, loadSettings, type SessionDeps } from "../sessions/policy.js";
 import { getSnapshot } from "../sessions/snapshot.js";
 import { normalizeWord } from "./forms.js";
@@ -25,7 +25,33 @@ function visibleEntries(db: Db): Map<string, { id: string; learned: boolean }> {
 }
 
 /** every approved + released vocabulary exercise, whether or not it can still be used */
-function bank(db: Db): Array<{ revisionId: string; content: string; difficulty: string; rubricVersion: string }> {
+type BankRow = { revisionId: string; content: string; difficulty: string; rubricVersion: string };
+type ParsedBankRow = { revisionId: string; lemma: string; family: VocabularyCandidate["family"]; difficulty: string; rubricVersion: string };
+
+/** the approved vocabulary bank, parsed once per state of the approved content (see `cachedByContent`); read-only for callers */
+function parsedBank(db: Db): { total: number; rows: readonly ParsedBankRow[] } {
+  return cachedByContent(db, "vocabulary:bank", () => {
+    const all = bank(db);
+    const rows: ParsedBankRow[] = [];
+    for (const r of all) {
+      const meta = VocabularyPracticeMetadataSchema.safeParse(JSON.parse(r.content));
+      if (meta.success) rows.push({ revisionId: r.revisionId, lemma: normalizeWord(meta.data.target.lemma), family: meta.data.family, difficulty: r.difficulty, rubricVersion: r.rubricVersion });
+    }
+    return { total: all.length, rows };
+  });
+}
+
+/** vocabulary drafts that are not approved and released; they depend on the same content tables, so they are cached the same way */
+const draftsNotReleased = (db: Db): number =>
+  cachedByContent(db, "vocabulary:drafts", () => (db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM exercise_revisions er
+        WHERE json_type(er.content_json, '$.vocabulary') IS NOT NULL
+          AND er.exercise_id NOT IN (SELECT exercise_id FROM selectable_revisions)`, // a revision replaced by a newer approved one is history, not a draft
+    )
+    .get() as { n: number }).n);
+
+function bank(db: Db): BankRow[] {
   return db
     .prepare(
       `SELECT er.id AS revisionId, json_extract(er.content_json, '$.vocabulary') AS content, er.difficulty AS difficulty, er.rubric_version AS rubricVersion
@@ -33,7 +59,7 @@ function bank(db: Db): Array<{ revisionId: string; content: string; difficulty: 
         WHERE er.bank_role = 'practice' AND json_type(er.content_json, '$.vocabulary') IS NOT NULL
         ORDER BY er.id`,
     )
-    .all() as Array<{ revisionId: string; content: string; difficulty: string; rubricVersion: string }>;
+    .all() as BankRow[];
 }
 
 function unitsOf(db: Db): Map<string, Array<{ id: string; fingerprint: string }>> {
@@ -115,16 +141,14 @@ export function vocabularyCandidates(db: Db): { usable: VocabularyCandidate[]; s
   const usable: VocabularyCandidate[] = [];
   const shown: ShownCandidate[] = [];
   let approvedForWords = 0;
-  const all = bank(db);
-  for (const r of all) {
-    const meta = VocabularyPracticeMetadataSchema.safeParse(JSON.parse(r.content));
-    if (!meta.success) continue;
-    const entry = entries.get(normalizeWord(meta.data.target.lemma));
+  const { rows, total } = parsedBank(db);
+  for (const r of rows) {
+    const entry = entries.get(r.lemma);
     if (!entry) continue;
     approvedForWords++;
     const u = units.get(r.revisionId) ?? [];
     if (u.length === 0) continue;
-    const cand: VocabularyCandidate = { revisionId: r.revisionId, lemma: normalizeWord(meta.data.target.lemma), entryId: entry.id, learned: entry.learned, family: meta.data.family, difficulty: r.difficulty, rubricVersion: r.rubricVersion, units: u.map((x) => x.id), unitFingerprints: u.map((x) => x.fingerprint) };
+    const cand: VocabularyCandidate = { revisionId: r.revisionId, lemma: r.lemma, entryId: entry.id, learned: entry.learned, family: r.family, difficulty: r.difficulty, rubricVersion: r.rubricVersion, units: u.map((x) => x.id), unitFingerprints: u.map((x) => x.fingerprint) };
     const seen = shownAt.get(r.revisionId);
     if (seen) {
       // a repeat reserves the units never exposed (so they enter the ledger when shown); one held by another slot makes it ineligible
@@ -133,7 +157,7 @@ export function vocabularyCandidates(db: Db): { usable: VocabularyCandidate[]; s
       shown.push({ ...cand, unexposedUnits, lastShownAt: seen.at, lastSlotId: seen.slotId, lastOutcome: outcomeBySlot.get(seen.slotId) ?? (attempted.has(seen.slotId) ? "success" : null) });
     } else if (!u.some((x) => blocked.has(x.fingerprint))) usable.push(cand);
   }
-  return { usable, shown, approvedForWords, approvedTotal: all.length, events };
+  return { usable, shown, approvedForWords, approvedTotal: total, events };
 }
 
 export interface VocabularyPracticeStatus {
@@ -165,13 +189,7 @@ export function vocabularyPracticeStatus(db: Db, now: Date = new Date(), candida
   const n = focus ? FOCUS_CONFIG.taskCount : vocabularyTaskCount(settings.values);
   const { usable, shown, approvedForWords, events } = candidates;
   const entries = visibleEntries(db);
-  const drafts = (db
-    .prepare(
-      `SELECT COUNT(*) AS n FROM exercise_revisions er
-        WHERE json_type(er.content_json, '$.vocabulary') IS NOT NULL
-          AND er.exercise_id NOT IN (SELECT exercise_id FROM selectable_revisions)`, // a revision replaced by a newer approved one is history, not a draft
-    )
-    .get() as { n: number }).n;
+  const drafts = draftsNotReleased(db);
   const active = db.prepare("SELECT s.id FROM sessions s JOIN vocabulary_sessions v ON v.session_id = s.id WHERE s.status = 'active' ORDER BY s.created_at DESC LIMIT 1").get() as { id: string } | undefined;
   const all = Number.MAX_SAFE_INTEGER;
   // `available` = the largest session (up to the configured size) the picker can really build with the soft repeat cap and the new-word cap

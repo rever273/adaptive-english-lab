@@ -51,16 +51,16 @@ export function summaryOf(db: Db, sessionId: string): VtSummary {
   const review = (sql: string): number => (db.prepare(`SELECT COUNT(*) AS n FROM vocab_typing_reviews WHERE session_id = ? AND ${sql}`).get(sessionId) as { n: number }).n;
   const known = count("screen_known");
   const unknown = count("screen_unknown");
-  const learned = count("learn_learned");
+  const learned = (db.prepare("SELECT COUNT(*) AS n FROM vocab_typing_events WHERE session_id = ? AND kind = 'learn_learned' AND is_confirmation = 0").get(sessionId) as { n: number }).n;
   // words met but not (yet) marked learned in this session, plus words whose check failed
-  const stillLearning = (db.prepare("SELECT COUNT(DISTINCT lemma) AS n FROM (SELECT lemma FROM vocab_typing_events WHERE session_id = ? AND kind = 'learn_exposure' UNION SELECT lemma FROM vocab_typing_reviews WHERE session_id = ? AND rating = 'again') WHERE lemma NOT IN (SELECT lemma FROM vocab_typing_events WHERE session_id = ? AND kind = 'learn_learned')").get(sessionId, sessionId, sessionId) as { n: number }).n;
+  const stillLearning = (db.prepare("SELECT COUNT(DISTINCT lemma) AS n FROM (SELECT lemma FROM vocab_typing_events WHERE session_id = ? AND kind = 'learn_exposure' UNION SELECT lemma FROM vocab_typing_reviews WHERE session_id = ? AND rating = 'again') WHERE lemma NOT IN (SELECT lemma FROM vocab_typing_events WHERE session_id = ? AND kind = 'learn_learned' AND is_confirmation = 0)").get(sessionId, sessionId, sessionId) as { n: number }).n;
   const checks = review("1 = 1");
   return {
     screened: known + unknown,
     known,
     unknown,
     notUseful: count("screen_not_useful") + count("screen_archived"),
-    cards: learned + stillLearning + checks,
+    cards: (db.prepare("SELECT COUNT(*) AS n FROM vocab_typing_events WHERE session_id = ? AND stage = 'learning'").get(sessionId) as { n: number }).n + checks,
     learned,
     stillLearning,
     checksPassed: review("rating = 'good'"),

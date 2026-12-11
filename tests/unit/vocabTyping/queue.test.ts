@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { LEARN_QUEUE_VERSION, QUEUE_DEFAULTS, nextCard, summarise, type Answer, type AnswerKind, type LearnPlan, type PlanWord } from "../../../apps/server/src/domain/vocabTyping/queue.js";
 
 const word = (lemma: string, o: { kind?: "check" | "learn"; sentences?: number } = {}): PlanWord => ({ lemma, kind: o.kind ?? "learn", isNew: true, sentences: Array.from({ length: o.sentences ?? 4 }, (_, i) => ({ id: `${lemma}-s${i}`, seenBefore: false })) });
-const plan = (words: PlanWord[], maxCards = 30): LearnPlan => ({ version: LEARN_QUEUE_VERSION, params: { maxCards, ...QUEUE_DEFAULTS }, words });
+const plan = (words: PlanWord[], maxCards = 30, version: string = LEARN_QUEUE_VERSION): LearnPlan => ({ version, params: { maxCards, ...QUEUE_DEFAULTS }, words });
 
 /** plays a session: `decide(lemma, show, kind)` returns the answer of each card */
 function play(p: LearnPlan, decide: (lemma: string, show: number, kind: "check" | "learn") => AnswerKind, hidden = new Set<string>()) {
@@ -18,12 +18,30 @@ function play(p: LearnPlan, decide: (lemma: string, show: number, kind: "check" 
   return { cards, answers };
 }
 
-describe("vt-learn-v1 queue", () => {
-  it("starts with the due checks, then words met before, then new ones (the plan order)", () => {
+describe("Vocabulary Typing queue", () => {
+  it("replays old plans with the original order", () => {
+    const p = plan([word("chk", { kind: "check" }), word("learn")], 30, "vt-learn-v1");
+    const { cards } = play(p, (_l, _s, kind) => kind === "check" ? "check_pass" : "learned");
+    expect(cards.map((c) => c.kind)).toEqual(["check", "learn"]);
+  });
+
+  it("opens with full sentences and reserves the final cards for recall of confirmed words", () => {
     const p = plan([word("chk1", { kind: "check" }), word("chk2", { kind: "check" }), word("old1"), word("new1")]);
-    const { cards } = play(p, () => "learned");
-    expect(cards.map((c) => c.lemma)).toEqual(["chk1", "chk2", "old1", "new1"]);
-    expect(cards.slice(0, 2).every((c) => c.kind === "check")).toBe(true);
+    const { cards } = play(p, (l, _show, kind) => kind === "check" ? "check_pass" : l.startsWith("chk") ? "confirmed" : "learned");
+    expect(cards.map((c) => c.lemma)).toEqual(["chk1", "chk2", "old1", "new1", "chk1", "chk2"]);
+    expect(cards.map((c) => c.kind)).toEqual(["learn", "learn", "learn", "learn", "check", "check"]);
+    expect(cards[4]!.sentenceId).not.toBe(cards[0]!.sentenceId);
+
+    const tight = plan([word("chk", { kind: "check" }), word("learn")], 4);
+    const capped = play(tight, (l, _show, kind) => kind === "check" ? "check_pass" : l === "chk" ? "confirmed" : "still");
+    expect(capped.cards.map((c) => c.kind)).toEqual(["learn", "learn", "learn", "check"]);
+  });
+
+  it("uses a familiar sentence for confirmation and saves an unseen one for recall", () => {
+    const check = word("chk", { kind: "check" });
+    check.sentences[2]!.seenBefore = true;
+    const { cards } = play(plan([check]), (_l, _show, kind) => kind === "check" ? "check_pass" : "confirmed");
+    expect(cards.map((c) => c.sentenceId)).toEqual(["chk-s2", "chk-s0"]);
   });
 
   it("Learned removes the word from the session; Still learning brings it back after at least three other cards, in another sentence", () => {
@@ -54,22 +72,20 @@ describe("vt-learn-v1 queue", () => {
     expect(one.cards.map((c) => c.show)).toEqual([1, 2, 3, 4]);
   });
 
-  it("a passed check ends the word; a failed check returns it as a learning card later, never as a second check", () => {
+  it("leaves a failed recall for contextual learning in a later session", () => {
     const p = plan([word("chk", { kind: "check" }), word("a"), word("b"), word("c"), word("d"), word("e")]);
-    const { cards, answers } = play(p, (l, _s, kind) => (kind === "check" ? "check_fail" : "learned"));
+    const { cards, answers } = play(p, (l, _s, kind) => (kind === "check" ? "check_fail" : l === "chk" ? "confirmed" : "learned"));
     const chk = cards.filter((c) => c.lemma === "chk");
-    expect(chk.map((c) => c.kind)).toEqual(["check", "learn"]);
+    expect(chk.map((c) => c.kind)).toEqual(["learn", "check"]);
     expect(chk[1]!.sentenceId).not.toBe(chk[0]!.sentenceId);
     expect(cards.map((c) => c.lemma).indexOf("chk", 1)).toBeGreaterThanOrEqual(4);
-    expect(summarise(answers)).toMatchObject({ checksFailed: 1, checksPassed: 0, learned: 6, stillLearning: 0 });
-    const passed = play(p, (_l, _s, kind) => (kind === "check" ? "check_pass" : "learned"));
-    expect(passed.cards.filter((c) => c.lemma === "chk")).toHaveLength(1);
+    expect(summarise(answers)).toMatchObject({ checksFailed: 1, checksPassed: 0, learned: 5, stillLearning: 1 });
   });
 
   it("a skipped check (bad example) is not repeated in the session", () => {
     const p = plan([word("chk", { kind: "check" }), word("a")]);
-    const { cards } = play(p, (_l, _s, kind) => (kind === "check" ? "check_skipped" : "learned"));
-    expect(cards.map((c) => c.lemma)).toEqual(["chk", "a"]);
+    const { cards } = play(p, (l, _s, kind) => (kind === "check" ? "check_skipped" : l === "chk" ? "confirmed" : "learned"));
+    expect(cards.map((c) => c.lemma)).toEqual(["chk", "a", "chk"]);
   });
 
   it("stops at the card limit and leaves unfinished words alone", () => {

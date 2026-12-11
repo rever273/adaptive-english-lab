@@ -1,7 +1,7 @@
 import { clampMultiplier, selectSession, scaleQuotas, discoveryProbeLimit, type Candidate } from "@english-lab/learning";
 import { difficultyLevels, voiceTaskCount, type ShortageDetails } from "@english-lab/contracts";
 import type { Db } from "../../db/open.js";
-import { loadBlockedFingerprints, loadCandidates } from "./bank.js";
+import { loadBlockedFingerprints, loadCandidates, type BankCandidate } from "./bank.js";
 import { withRepeats } from "./repeats.js";
 import { loadBlueprint, loadPlan, loadSettings, type SessionDeps } from "./policy.js";
 
@@ -20,7 +20,15 @@ const SIMULATION_CAP = 50;
  * is written: no reservation, no exposure, no decision.
  */
 const CACHE_TTL_MS = 60_000;
-const readinessCache = new WeakMap<Db, { signature: string; at: number; byLesson: Map<string, Readiness> }>();
+/** what every lesson's simulation reads (the whole practice bank, its repeats, the blocked units): loaded once per data signature, not once per lesson */
+interface SharedInput {
+  settings: ReturnType<typeof loadSettings>;
+  plan: ReturnType<typeof loadPlan>;
+  candidates: BankCandidate[];
+  shortageCandidates: BankCandidate[];
+  blocked: ReadonlySet<string>;
+}
+const readinessCache = new WeakMap<Db, { signature: string; at: number; byLesson: Map<string, Readiness>; shared?: SharedInput }>();
 // Tables whose change can alter what a lesson can be built from; counts are enough because they are append-only (sessions also change status).
 const SIGNATURE_TABLES = ["content_state_events", "release_items", "exposures", "session_slots", "prompt_reservations", "settings_revisions", "learning_plans", "blueprint_revisions", "attempts", "assessment_revisions"];
 function dataSignature(db: Db): string {
@@ -31,26 +39,54 @@ function dataSignature(db: Db): string {
 
 /** Cached for a minute and dropped as soon as the underlying data changes, so the dashboard stays fast without going stale. */
 export function computeReadiness(db: Db, deps: SessionDeps, blueprintRevisionId: string): Readiness {
+  return computeReadinessMany(db, deps, [blueprintRevisionId]).get(blueprintRevisionId)!;
+}
+
+/** several lessons at once (the dashboard): the data signature is read once and the bank is loaded once for all of them */
+export function computeReadinessMany(db: Db, deps: SessionDeps, blueprintRevisionIds: readonly string[]): Map<string, Readiness> {
+  const out = new Map<string, Readiness>();
+  if (blueprintRevisionIds.length === 0) return out;
   const signature = dataSignature(db);
   let entry = readinessCache.get(db);
   if (!entry || entry.signature !== signature || deps.now().getTime() - entry.at > CACHE_TTL_MS) {
     entry = { signature, at: deps.now().getTime(), byLesson: new Map() };
     readinessCache.set(db, entry);
   }
-  let value = entry.byLesson.get(blueprintRevisionId);
-  if (!value) { value = simulateReadiness(db, deps, blueprintRevisionId); entry.byLesson.set(blueprintRevisionId, value); }
-  return value;
+  for (const id of blueprintRevisionIds) {
+    let value = entry.byLesson.get(id);
+    if (!value) {
+      entry.shared ??= loadShared(db, deps);
+      value = simulateReadiness(db, entry.shared, id);
+      entry.byLesson.set(id, value);
+    }
+    out.set(id, value);
+  }
+  return out;
 }
 
-function simulateReadiness(db: Db, deps: SessionDeps, blueprintRevisionId: string): Readiness {
-  const blueprint = loadBlueprint(db, blueprintRevisionId);
+function loadShared(db: Db, deps: SessionDeps): SharedInput {
   const settings = loadSettings(db);
   const plan = loadPlan(db, deps);
-  // D68: fresh exercises plus the repeats that are due now (the same set createPracticeSession would use)
-  const bank = loadCandidates(db, "practice", blueprint.policy.skillPool, difficultyLevels(settings.values));
-  let candidates = withRepeats(db, bank, deps.now()).candidates;
-  let shortageCandidates = withRepeats(db, bank, deps.now(), "shortage").candidates;
-  const blocked = loadBlockedFingerprints(db);
+  // D68: fresh exercises plus the repeats that are due now (the same set createPracticeSession would use). Whether an exercise is a
+  // candidate or a due repeat depends on that exercise alone, so the whole bank is prepared once and each lesson takes its own skills.
+  const bank = loadCandidates(db, "practice", [], difficultyLevels(settings.values));
+  return {
+    settings,
+    plan,
+    candidates: withRepeats(db, bank, deps.now()).candidates,
+    shortageCandidates: withRepeats(db, bank, deps.now(), "shortage").candidates,
+    blocked: loadBlockedFingerprints(db),
+  };
+}
+
+function simulateReadiness(db: Db, shared: SharedInput, blueprintRevisionId: string): Readiness {
+  const blueprint = loadBlueprint(db, blueprintRevisionId);
+  const { settings, plan } = shared;
+  const pool = new Set(blueprint.policy.skillPool);
+  const inPool = (c: BankCandidate) => pool.size === 0 || pool.has(c.skillId);
+  let candidates = shared.candidates.filter(inPool);
+  let shortageCandidates = shared.shortageCandidates.filter(inPool);
+  const blocked = new Set(shared.blocked); // the simulation adds to its own copy
   const n = settings.values.taskCount;
   const quotas = scaleQuotas(blueprint.policy.quotas, n);
   const byId = new Map<string, Candidate>(shortageCandidates.map((c) => [c.revisionId, c]));

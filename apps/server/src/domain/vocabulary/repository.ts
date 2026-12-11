@@ -105,8 +105,38 @@ interface RevRow {
   based_on_user_rev: number | null;
 }
 
+type FullJob = { state: string; error: string | null };
+/** the per-word lookups that scan whole tables (attempts with their exercise JSON, enrichment jobs); computed once for a whole page */
+interface ViewBatch {
+  practised: Map<string, number>;
+  latestFullJob: Map<string, FullJob>;
+}
+
+const PRACTISED_SQL = `SELECT lower(json_extract(er.content_json, '$.vocabulary.target.lemma')) AS lemma, COUNT(*) AS n FROM attempts t JOIN session_slots ss ON ss.id = t.slot_id JOIN vocabulary_sessions vs ON vs.session_id = ss.session_id
+     JOIN exercise_revisions er ON er.id = ss.exercise_revision_id
+    WHERE t.attempt_no = 1`;
+const FULL_JOB_SQL = `SELECT json_extract(payload_json, '$.entryId') AS entryId, state, error_code AS error FROM jobs
+    WHERE kind = 'vocabulary_enrichment' AND COALESCE(json_extract(payload_json, '$.levelOnly'), 0) = 0`;
+
+function viewBatch(db: Db): ViewBatch {
+  const practised = new Map((db.prepare(`${PRACTISED_SQL} GROUP BY 1`).all() as Array<{ lemma: string | null; n: number }>).flatMap((r) => (r.lemma === null ? [] : [[r.lemma, r.n] as const])));
+  const latestFullJob = new Map<string, FullJob>();
+  // newest first: the first row seen for an entry is its latest job
+  for (const r of db.prepare(`${FULL_JOB_SQL} ORDER BY created_at DESC, rowid DESC`).all() as Array<FullJob & { entryId: string | null }>) {
+    if (r.entryId !== null && !latestFullJob.has(r.entryId)) latestFullJob.set(r.entryId, { state: r.state, error: r.error });
+  }
+  return { practised, latestFullJob };
+}
+
+/** many entries at once: the table-wide lookups run once instead of once per word */
+const viewMany = (db: Db, rows: EntryRow[]): EntryView[] => {
+  if (rows.length === 0) return [];
+  const batch = viewBatch(db);
+  return rows.map((r) => view(db, r, batch));
+};
+
 /** a USER's non-empty field always wins over a model draft; the draft only fills what the learner left empty */
-function view(db: Db, e: EntryRow): EntryView {
+function view(db: Db, e: EntryRow, batch?: ViewBatch): EntryView {
   const revs = db.prepare("SELECT revision, translation_ru, part_of_speech, example_en, collocations_json, source, based_on_user_rev FROM vocabulary_revisions WHERE entry_id = ? ORDER BY revision DESC").all(e.id) as RevRow[];
   const user = revs.find((r) => r.source === "user");
   const model = revs.find((r) => r.source !== "user");
@@ -119,17 +149,11 @@ function view(db: Db, e: EntryRow): EntryView {
   const shown = db.prepare("SELECT COUNT(*) AS n, COUNT(DISTINCT slot_id) AS s, MAX(created_at) AS last FROM vocabulary_encounters WHERE entry_id = ? AND kind = 'displayed'").get(e.id) as { n: number; s: number; last: string | null };
   const level = db.prepare("SELECT level FROM vocabulary_levels WHERE entry_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(e.id) as { level: string } | undefined;
   const lex = db.prepare("SELECT transcription, definition_ru AS d, synonyms_json AS s, irregular_forms_json AS i, frequency FROM vocabulary_lexicon WHERE entry_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(e.id) as { transcription: string; d: string; s: string; i: string; frequency: number | null } | undefined;
-  const practised = (db
-    .prepare(
-      `SELECT COUNT(*) AS n FROM attempts t JOIN session_slots ss ON ss.id = t.slot_id JOIN vocabulary_sessions vs ON vs.session_id = ss.session_id
-         JOIN exercise_revisions er ON er.id = ss.exercise_revision_id
-        WHERE t.attempt_no = 1 AND lower(json_extract(er.content_json, '$.vocabulary.target.lemma')) = ?`,
-    )
-    .get(e.lemma) as { n: number }).n;
+  const practised = batch ? (batch.practised.get(e.lemma) ?? 0) : (db.prepare(`${PRACTISED_SQL} AND lower(json_extract(er.content_json, '$.vocabulary.target.lemma')) = ?`).get(e.lemma) as { n: number }).n;
   const pending = db.prepare("SELECT 1 FROM jobs WHERE idempotency_key LIKE ? AND state IN ('queued','waiting_for_gpu','running','paused') LIMIT 1").get(`vocab:${e.id}:%`) !== undefined;
   const translation = pick(user?.translation_ru, model?.translation_ru);
   const modelResult = model ? db.prepare("SELECT jr.schema_version AS schema FROM vocabulary_revisions vr LEFT JOIN job_results jr ON jr.id = vr.job_result_id WHERE vr.entry_id = ? AND vr.revision = ?").get(e.id, model.revision) as { schema: string | null } | undefined : undefined;
-  const latestFullJob = db.prepare("SELECT state, error_code AS error FROM jobs WHERE kind = 'vocabulary_enrichment' AND json_extract(payload_json, '$.entryId') = ? AND COALESCE(json_extract(payload_json, '$.levelOnly'), 0) = 0 ORDER BY created_at DESC, rowid DESC LIMIT 1").get(e.id) as { state: string; error: string | null } | undefined;
+  const latestFullJob = batch ? batch.latestFullJob.get(e.id) : (db.prepare(`${FULL_JOB_SQL} AND json_extract(payload_json, '$.entryId') = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(e.id) as FullJob | undefined);
   return {
     id: e.id,
     lemma: e.lemma,
@@ -244,14 +268,13 @@ export function listWords(db: Db, o: { q?: string; learned?: boolean; limit?: nu
     const total = (db.prepare(`SELECT COUNT(*) AS n FROM vocabulary_entries ${where}`).get({ learned: params.learned }) as { n: number }).n;
     const selected = db.prepare(`SELECT id, lemma, pos, learned, user_revision, surface_forms_json, created_at FROM vocabulary_entries ${where}
       ORDER BY COALESCE((SELECT MAX(created_at) FROM vocabulary_encounters WHERE entry_id=vocabulary_entries.id AND kind='displayed'), '') DESC, created_at DESC, lemma ASC LIMIT @limit`).all(params) as EntryRow[];
-    return { words: selected.map((r) => view(db, r)), total };
+    return { words: viewMany(db, selected), total };
   }
   const rows = (db.prepare("SELECT id, lemma, pos, learned, user_revision, surface_forms_json, created_at FROM vocabulary_entries ORDER BY lemma").all() as EntryRow[]).filter((r) => !isRemoved(db, r.id));
   const q = o.q ? normalizeWord(o.q) : "";
   // most recently shown first, then never-shown words by when they were saved (newest first)
   const recent = (v: EntryView) => v.lastSeen ?? "";
-  const all = rows
-    .map((r) => view(db, r))
+  const all = viewMany(db, rows)
     .sort((a, b) => recent(b).localeCompare(recent(a)) || b.createdAt.localeCompare(a.createdAt))
     .filter((v) => (o.learned === undefined || v.learned === o.learned) && (q === "" || v.lemma.includes(q) || v.translation.text.toLowerCase().includes(q) || v.surfaceForms.some((f) => f.includes(q))));
   return { words: all.slice(0, o.limit ?? 500), total: all.length };

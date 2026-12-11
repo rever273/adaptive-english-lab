@@ -12,9 +12,9 @@ export function feedbackSound(feedback: Pick<FeedbackResponse, "state" | "verdic
 
 export type GameSound = "shoot" | "explode" | "fail";
 /** the daily practice goal reached (only the daily goal notice uses it) */
-export type GoalSound = "goal";
+export type GoalSound = "goal" | "allGoals";
 
-const VOLUME: Record<FeedbackSound | "complete" | GameSound | GoalSound, number> = { correct: 0.175, incorrect: 0.175, complete: 0.175, shoot: 0.12, explode: 0.2, fail: 0.2, goal: 0.22 };
+const VOLUME: Record<FeedbackSound | "complete" | GameSound | GoalSound, number> = { correct: 0.175, incorrect: 0.175, complete: 0.175, shoot: 0.12, explode: 0.2, fail: 0.2, goal: 0.22, allGoals: 0.24 };
 
 type Kind = FeedbackSound | "complete" | GameSound | GoalSound;
 

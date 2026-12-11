@@ -48,14 +48,14 @@ export function weakPairs(db: Db, limit: number): string[] {
     .map((x) => x.p.pair);
 }
 
-/** the part of the insight worth showing in the statistics: a few slowest and a few most mistyped pairs */
+/** the part of the insight worth showing in the statistics: the 20 slowest and the 20 most mistyped pairs */
 export function keyInsights(db: Db): { slowPairs: Array<{ pair: string; meanMs: number; count: number }>; errorPairs: Array<{ pair: string; errorRate: number; count: number }>; typicalMs: number | null } {
   const all = pairInsights(db);
   const totalCount = all.reduce((a, p) => a + p.count, 0);
   const typicalMs = totalCount > 0 ? Math.round(all.reduce((a, p) => a + p.meanMs * p.count, 0) / totalCount) : null;
   return {
-    slowPairs: [...all].sort((a, b) => b.slowness - a.slowness).slice(0, 5).map((p) => ({ pair: p.pair, meanMs: p.meanMs, count: p.count })),
-    errorPairs: all.filter((p) => p.errorRate > 0).sort((a, b) => b.errorRate - a.errorRate).slice(0, 5).map((p) => ({ pair: p.pair, errorRate: p.errorRate, count: p.count })),
+    slowPairs: [...all].sort((a, b) => b.slowness - a.slowness).slice(0, 20).map((p) => ({ pair: p.pair, meanMs: p.meanMs, count: p.count })),
+    errorPairs: all.filter((p) => p.errorRate > 0).sort((a, b) => b.errorRate - a.errorRate).slice(0, 20).map((p) => ({ pair: p.pair, errorRate: p.errorRate, count: p.count })),
     typicalMs,
   };
 }

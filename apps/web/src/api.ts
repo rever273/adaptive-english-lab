@@ -334,6 +334,7 @@ export {
   sendVocabEvent,
   sendVocabReview,
   flagVocabSentence,
+  requestVocabHint,
   completeVocabSession,
   recordVocabActivity,
   fetchVocabTypingAnalytics,

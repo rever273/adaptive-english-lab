@@ -58,6 +58,8 @@ export interface VtLearnCard {
   /** which showing of the word in this session (1-based) and the most there can be */
   show: number;
   maxShows: number;
+  /** a due word to recognise in context before independent recall */
+  confirmation?: boolean;
 }
 /** the answer, the word, its translation and the audio stay on the server until the answer is in */
 export interface VtCheckCard {
@@ -66,6 +68,7 @@ export interface VtCheckCard {
   gapped: string;
   textRu: string;
   pos: string;
+  hint?: string;
 }
 export type VtCard = VtScreeningCard | VtLearnCard | VtCheckCard;
 
@@ -80,6 +83,7 @@ export interface VtCheckResult {
   sentenceId: string;
   textRu: string;
   word: VtWordFacts;
+  hintCount?: number;
 }
 
 export interface VtSummary {

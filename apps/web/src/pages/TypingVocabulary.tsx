@@ -8,6 +8,7 @@ import { createTyper, keyStatsOf, mergePairs, typeKey, typingFacts, typingTarget
 import { useVocabTypingActivity } from "../vocabTypingActivity";
 import { CYRILLIC, LAYOUT_HINT, Toast, useToast } from "./typingShared";
 import { Stat, VT_TIPS, errorText, estimateText, fmtDuration, speakWord, speakWordIfCached, useEventId, useTypingSounds } from "./vocabTypingShared";
+import { stopVocabSpeech } from "./vocabTypingSpeech";
 
 const LISTEN_KEY = "F4";
 
@@ -74,6 +75,7 @@ export function VocabScreening({ sessionId, tabId, initial, onNext, onDone, onDa
     setTyper(createTyper(lemma));
     // only a clip that is already stored: screening shows many words and must not spend ElevenLabs credits (Listen, F4, still asks for it)
     if (st.settings.speakWord) void speakWordIfCached(lemma);
+    return stopVocabSpeech;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lemma]);
 
@@ -90,6 +92,7 @@ export function VocabScreening({ sessionId, tabId, initial, onNext, onDone, onDa
     const t = typerRef.current;
     // the typer of the PREVIOUS word may still be in the ref for a moment after the card changed
     if (!card || !t || t.target !== typingTarget(card.word.lemma) || busy.current) return;
+    stopVocabSpeech();
     busy.current = true;
     setError(null);
     try {

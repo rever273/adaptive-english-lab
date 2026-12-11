@@ -50,13 +50,13 @@ export function buildAnalytics(db: Db, deps: Deps, days: number): VtAnalytics {
   const dailyFrom = addDays(today, -(Math.min(days, MAX_DAILY) - 1));
   const day = new Map<string, { date: string; ms: number; chars: number; errors: number; activeMs: number; known: number; unknown: number; notUseful: number; learned: number; verified: number }>();
   for (let d = dailyFrom; d <= today; d = addDays(d, 1)) day.set(d, { date: d, ms: 0, chars: 0, errors: 0, activeMs: 0, known: 0, unknown: 0, notUseful: 0, learned: 0, verified: 0 });
-  for (const r of db.prepare("SELECT local_date AS d, kind, typing_json AS t FROM vocab_typing_events WHERE local_date >= ?").all(dailyFrom) as Array<{ d: string; kind: string; t: string }>) {
+  for (const r of db.prepare("SELECT local_date AS d, kind, is_confirmation AS confirmation, typing_json AS t FROM vocab_typing_events WHERE local_date >= ?").all(dailyFrom) as Array<{ d: string; kind: string; confirmation: number; t: string }>) {
     const x = day.get(r.d);
     if (!x) continue;
     if (r.kind === "screen_known") x.known++;
     else if (r.kind === "screen_unknown") x.unknown++;
     else if (r.kind === "screen_not_useful" || r.kind === "screen_archived") x.notUseful++;
-    else if (r.kind === "learn_learned") x.learned++;
+    else if (r.kind === "learn_learned" && !r.confirmation) x.learned++;
     const t = JSON.parse(r.t) as { activeMs?: number; chars?: number; errors?: number };
     x.activeMs += t.activeMs ?? 0;
     x.chars += t.chars ?? 0;

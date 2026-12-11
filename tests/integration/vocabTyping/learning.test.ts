@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { VtCheckCard, VtLearnCard } from "@english-lab/contracts";
-import { flagCard, recordCheck, recordLearn, startLearning } from "../../../apps/server/src/domain/vocabTyping/learning.js";
+import { flagCard, recordCheck, recordLearn, requestCheckHint, startLearning } from "../../../apps/server/src/domain/vocabTyping/learning.js";
 import { buildOverview, listWords } from "../../../apps/server/src/domain/vocabTyping/overview.js";
 import { buildAnalytics } from "../../../apps/server/src/domain/vocabTyping/analytics.js";
 import { completeSession, recordScreening, startScreening } from "../../../apps/server/src/domain/vocabTyping/sessions.js";
@@ -109,10 +109,16 @@ describe("Vocabulary Typing learning", () => {
     // the same day: not due, nothing to learn either
     expect(startLearning(db, deps, "t")).toBeNull();
     expect(emptyLearningState(db, deps).empty).toMatchObject({ reason: "all_done", nextDue: "2026-11-25" });
-    // the next learning day: three checks
+    // The next day first asks the learner to recognise each word in context.
     deps.advance(24 * 3600_000);
     expect(buildOverview(db, deps).learning).toMatchObject({ dueNow: 3, awaiting: 3 });
     const s2 = startLearning(db, deps, "t")!;
+    const confirmations = Array.from({ length: 3 }, () => {
+      const card = learnIt(db, deps, s2.sessionId, "learn_learned");
+      expect(card).toMatchObject({ kind: "learn", confirmation: true });
+      return card;
+    });
+    expect(startLearning(db, deps, "t")).toEqual({ sessionId: s2.sessionId, resumed: true });
     const st = sessionState(db, s2.sessionId);
     const card = st.card as VtCheckCard;
     expect(card.kind).toBe("check");
@@ -132,8 +138,7 @@ describe("Vocabulary Typing learning", () => {
     expect(summarise(loadFacts(db).get(failed)!).state).toBe("learning");
     // typo: good, 3 XP; exact: good, 5 XP; each only once
     const second = after.card as VtCheckCard;
-    const plan = (JSON.parse((db.prepare("SELECT plan_json AS p FROM vocab_typing_sessions WHERE id = ?").get(s2.sessionId) as { p: string }).p) as { words: Array<{ lemma: string }> }).words;
-    const target = plan[second.cardIndex]!.lemma; // the checks follow the plan order
+    const target = confirmations[1]!.word.lemma;
     expect(target).not.toBe(failed);
     const before = xp(db);
     const expected = (db.prepare("SELECT t.surface AS s FROM vocab_typing_sentence_targets t WHERE t.lemma = ? LIMIT 1").get(target) as { s: string }).s;
@@ -141,25 +146,23 @@ describe("Vocabulary Typing learning", () => {
     recordCheck(db, deps, s2.sessionId, { clientEventId: answer, tabId: "t", cardIndex: second.cardIndex, text: expected.toUpperCase() });
     after = sessionState(db, s2.sessionId);
     expect(after.lastCheck).toMatchObject({ outcome: "correct", rating: "good" });
+    expect(after.lastCheck!.sentenceId).not.toBe(confirmations[1]!.sentence.id);
     expect(xp(db) - before).toBe(5);
     recordCheck(db, deps, s2.sessionId, { clientEventId: answer, tabId: "t", cardIndex: second.cardIndex, text: expected.toUpperCase() });
     expect(xp(db) - before).toBe(5);
     expect((db.prepare("SELECT COUNT(*) AS n FROM vocab_typing_reviews").get() as { n: number }).n).toBe(2);
     expect(summarise(loadFacts(db).get(after.lastCheck!.lemma)!).state).toBe("verified");
-    // the failed word is not checked twice in the session; it comes back as a learning card
-    const rest: string[] = [];
-    for (let c = sessionState(db, s2.sessionId).card; c; c = sessionState(db, s2.sessionId).card) {
-      rest.push(c.kind);
-      if (c.kind === "check") recordCheck(db, deps, s2.sessionId, { clientEventId: uuid(), tabId: "t", cardIndex: c.cardIndex, text: null });
-      else recordLearn(db, deps, s2.sessionId, { clientEventId: uuid(), tabId: "t", cardIndex: c.cardIndex, kind: "learn_learned", typing });
-    }
-    expect(rest).toContain("learn");
+    const last = sessionState(db, s2.sessionId).card!;
+    expect(last.kind).toBe("check");
+    recordCheck(db, deps, s2.sessionId, { clientEventId: uuid(), tabId: "t", cardIndex: last.cardIndex, text: null });
+    expect(sessionState(db, s2.sessionId).finished).toBe(true);
     expect(db.prepare("SELECT COUNT(*) AS n FROM vocab_typing_reviews WHERE lemma = ?").get(failed)).toEqual({ n: 1 });
     expect(db.prepare("SELECT outcome FROM vocab_typing_reviews WHERE outcome = 'revealed'").all().length).toBe(1);
     // analytics can read it all
     const a = buildAnalytics(db, deps, 30);
     expect(a.learning.checksPassed + a.learning.checksFailed).toBe(3);
     expect(a.knownNow.verified).toBe(1);
+    expect(a.daily.find((d) => d.date === "2026-11-25")?.learned).toBe(0);
     expect(a.attribution).toContain("Tatoeba");
   });
 
@@ -180,13 +183,61 @@ describe("Vocabulary Typing learning", () => {
     completeSession(db, deps, s1.sessionId, "t");
     deps.advance(24 * 3600_000);
     const s2 = startLearning(db, deps, "t")!;
+    for (let i = 0; i < 4; i++) learnIt(db, deps, s2.sessionId, "learn_learned");
     const check = sessionState(db, s2.sessionId).card as VtCheckCard;
     flagCard(db, deps, s2.sessionId, { clientEventId: uuid(), tabId: "t", cardIndex: check.cardIndex });
     expect(db.prepare("SELECT outcome, rating FROM vocab_typing_reviews").all()).toEqual([{ outcome: "skipped", rating: null }]);
-    expect(xp(db)).toBe(4 + 2 * 4); // 4 screening words and 4 typed sentences; the skipped check earns nothing
+    expect(xp(db)).toBe(4 + 2 * 8); // screening and typed sentences only
     // the skipped check changes nothing about the word: still awaiting, and it can be checked another time
     const rows = listWords(db, { filter: "awaiting_verification", limit: 20, offset: 0 });
     expect(rows.total).toBe(4);
+  });
+
+  it("takes an unremembered word back to contextual learning without opening a blank", async () => {
+    const { db, deps } = await prepared();
+    const [lemma] = screenUnknown(db, deps, 1);
+    const first = startLearning(db, deps, "t")!.sessionId;
+    learnIt(db, deps, first, "learn_learned");
+    completeSession(db, deps, first, "t");
+    deps.advance(24 * 3600_000);
+    const next = startLearning(db, deps, "t")!.sessionId;
+    expect(learnIt(db, deps, next, "learn_exposure").confirmation).toBe(true);
+    expect(summarise(loadFacts(db).get(lemma!)!).state).toBe("learning");
+    expect(learnIt(db, deps, next, "learn_learned").confirmation).toBeUndefined();
+    expect(sessionState(db, next).finished).toBe(true);
+    expect(startLearning(db, deps, "t")).toBeNull();
+    expect(buildOverview(db, deps).learning).toMatchObject({ dueNow: 0, awaiting: 1, verified: 0 });
+  });
+
+  it("keeps successive hints on resume, charges less XP, and rates a correct assisted answer Again", async () => {
+    const { db, deps } = await prepared();
+    const [lemma] = screenUnknown(db, deps, 1);
+    const first = startLearning(db, deps, "t")!.sessionId;
+    learnIt(db, deps, first, "learn_learned");
+    completeSession(db, deps, first, "t");
+    deps.advance(24 * 3600_000);
+    const id = startLearning(db, deps, "t")!.sessionId;
+    expect(() => requestCheckHint(db, deps, id, { cardIndex: 0, tabId: "t", clientEventId: uuid() })).toThrow(/not a check/);
+    learnIt(db, deps, id, "learn_learned");
+    const card = sessionState(db, id).card!;
+    expect(card.kind).toBe("check");
+    const hint = { cardIndex: card.cardIndex, tabId: "t", clientEventId: uuid() };
+    requestCheckHint(db, deps, id, hint);
+    requestCheckHint(db, deps, id, hint);
+    expect(sessionState(db, id).card).toMatchObject({ hint: lemma!.slice(0, 1) });
+    requestCheckHint(db, deps, id, { ...hint, clientEventId: uuid() });
+    expect(startLearning(db, deps, "t")).toEqual({ sessionId: id, resumed: true });
+    expect(sessionState(db, id).card).toMatchObject({ hint: lemma!.slice(0, 2) });
+    const before = xp(db);
+    const review = { ...hint, clientEventId: uuid(), text: lemma! };
+    recordCheck(db, deps, id, review);
+    recordCheck(db, deps, id, review);
+    const st = sessionState(db, id);
+    expect(st.lastCheck).toMatchObject({ hintCount: 2, outcome: "correct", rating: "again" });
+    expect(st.summary).toMatchObject({ learned: 0, stillLearning: 1, checksPassed: 0, checksFailed: 1 });
+    expect(summarise(loadFacts(db).get(lemma!)!).state).toBe("learning");
+    expect(xp(db) - before).toBe(1);
+    expect(db.prepare("SELECT rule_version FROM mode_xp_events WHERE source_id = (SELECT id FROM vocab_typing_reviews)").pluck().get()).toBe("vt-check-hints-v1");
   });
 
   it("lists words without a usable sentence as 'No examples' and keeps them out of the plan", async () => {

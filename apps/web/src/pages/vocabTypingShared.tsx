@@ -3,6 +3,7 @@ import type { VtEstimateView } from "@english-lab/contracts";
 import * as api from "../api";
 import type { TyperState } from "../game/vocabTypeEngine";
 import { playPracticeSound } from "../practiceSounds";
+import { playVocabSpeech } from "./vocabTypingSpeech";
 
 export const errorText = (e: unknown): string => (e instanceof api.ApiRequestError ? e.message : "Something went wrong.");
 
@@ -28,40 +29,14 @@ export const estimateText = (e: VtEstimateView | null): string => {
   return `≈ ${e.value.toLocaleString("en-US")} words (${(e.low ?? e.value).toLocaleString("en-US")}–${(e.high ?? e.value).toLocaleString("en-US")})`;
 };
 
-/** plays a clip and resolves when it has finished (or failed) */
-export async function playBlob(blob: Blob | null): Promise<void> {
-  if (!blob) return;
-  const url = URL.createObjectURL(blob);
-  const audio = new Audio(url);
-  const done = new Promise<void>((resolve) => {
-    audio.addEventListener("ended", () => resolve(), { once: true });
-    audio.addEventListener("error", () => resolve(), { once: true });
-    audio.addEventListener("pause", () => resolve(), { once: true });
-  });
-  try {
-    await audio.play();
-    await done;
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
-
 /** the word through ElevenLabs (D170): silent when it is switched off, blocked or fails */
-export async function speakWord(word: string): Promise<void> {
-  try {
-    await playBlob(await api.vocabularyTextSpeech(word));
-  } catch {
-    /* the word has no sound this time */
-  }
+export function speakWord(word: string): Promise<void> {
+  return playVocabSpeech((signal) => api.vocabularyTextSpeech(word, signal));
 }
 
 /** the word only if its clip is already stored: automatic playback must never spend ElevenLabs credits */
-export async function speakWordIfCached(word: string): Promise<void> {
-  try {
-    await playBlob(await api.vocabularyCachedSpeech(word));
-  } catch {
-    /* no sound this time */
-  }
+export function speakWordIfCached(word: string): Promise<void> {
+  return playVocabSpeech((signal) => api.vocabularyCachedSpeech(word, signal));
 }
 
 /** the typing sounds of Key Builder (a soft key click, a buzz on a wrong key), following the same Settings switch */
@@ -78,13 +53,11 @@ export function useTypingSounds(): (result: "ok" | "error") => void {
   }, []);
 }
 
-/** the sentence through local Piper */
-export async function speakSentence(text: string): Promise<void> {
-  try {
-    await playBlob(await api.fetchBookSpeech({ text }));
-  } catch {
-    /* the sentence has no sound this time */
-  }
+export function speakSentence(text: string, word?: string): Promise<void> {
+  const sentence = (signal: AbortSignal) => api.fetchBookSpeech({ text }, signal);
+  return word
+    ? playVocabSpeech((signal) => api.vocabularyTextSpeech(word, signal), sentence)
+    : playVocabSpeech(sentence);
 }
 
 /** keeps one stable client event id per card, so a retried decision is the same event (D168 idempotency) */

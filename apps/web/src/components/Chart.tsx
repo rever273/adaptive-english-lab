@@ -81,7 +81,7 @@ function axisOf(values: Array<number | null | undefined>, s: ChartSeries): Axis 
   return niceTicks(Math.max(1, ...present));
 }
 
-export function Chart({ points, bars, bars2, line, line2, ariaLabel, legend, secondary, connectGaps, height = DEFAULT_H, line3 }: { line3?: Pick<ChartSeries, "color">; height?: number; connectGaps?: boolean; points: ChartPoint[]; bars?: ChartSeries; bars2?: ChartSeries; line?: ChartSeries; line2?: ChartSeries; ariaLabel: string; legend?: string; secondary?: { factor: number; color: string; format: (v: number) => string } }) {
+export function Chart({ points, bars, bars2, line, line2, ariaLabel, legend, secondary, connectGaps, height = DEFAULT_H, line3, zone }: { zone?: { from: number; color: string; label?: string }; line3?: Pick<ChartSeries, "color">; height?: number; connectGaps?: boolean; points: ChartPoint[]; bars?: ChartSeries; bars2?: ChartSeries; line?: ChartSeries; line2?: ChartSeries; ariaLabel: string; legend?: string; secondary?: { factor: number; color: string; format: (v: number) => string } }) {
   const id = useId().replace(/:/g, "");
   const [hover, setHover] = useState<number | null>(null);
   const box = useRef<HTMLDivElement>(null);
@@ -179,6 +179,19 @@ export function Chart({ points, bars, bars2, line, line2, ariaLabel, legend, sec
           {points.map((p, i) => (i % every === 0 || i === n - 1) && (
             <text key={p.key} className="chart2-label" x={x(i)} y={H - 8} textAnchor="middle">{p.label}</text>
           ))}
+          {zone && (() => {
+            // a soft block behind the bars: from the goal up to the top of the plot (on the bars' axis, else the line's)
+            const ax = barAxis ?? lineAxis;
+            if (!ax || zone.from >= ax.top) return null;
+            const y0 = yOf(Math.max(zone.from, ax.min), ax);
+            return (
+              <g>
+                <rect x={padL} y={PAD_T} width={plotW} height={Math.max(0, y0 - PAD_T)} fill={zone.color} opacity={0.14} />
+                <line x1={padL} x2={W - padR} y1={y0} y2={y0} stroke={zone.color} strokeOpacity={0.55} strokeWidth={1} />
+                {zone.label && <text className="chart2-label" x={padL + 6} y={y0 - 5} fill={zone.color}>{zone.label}</text>}
+              </g>
+            );
+          })()}
           {hover !== null && <rect className="chart2-hover" x={padL + slot * hover} y={PAD_T} width={slot} height={plotH} rx={4} />}
           {bars && barAxis && points.map((p, i) => typeof p.bar === "number" && (
             <rect key={p.key} x={x(i) - bw / 2} y={yOf(p.bar, barAxis)} width={bars2 ? bw / 2 : bw} height={Math.max(1.5, base - yOf(p.bar, barAxis))} rx={Math.min(4, bw / 2)} fill={`url(#${id}b)`} opacity={p.muted ? 0.4 : hover === i ? 1 : 0.88} />

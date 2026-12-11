@@ -12,6 +12,8 @@ export type VtFactKind =
   | "restore"
   | "learn_exposure"
   | "learn_learned"
+  | "review_confirmed"
+  | "review_unconfirmed"
   | "review_good"
   | "review_again"
   /** a skipped (bad example) check: no rating, no change */
@@ -38,12 +40,14 @@ export function nextState(state: VtWordState, kind: VtFactKind): VtWordState {
     case "restore":
       return state === "excluded_by_learner" ? "unscreened" : state;
     case "learn_exposure":
+    case "review_confirmed":
       return state;
     case "learn_learned":
       return state === "learning" ? "awaiting_verification" : state;
     case "review_good":
       return state === "awaiting_verification" || state === "verified" ? "verified" : state;
     case "review_again":
+    case "review_unconfirmed":
       return state === "awaiting_verification" || state === "verified" ? "learning" : state;
     case "review_skipped":
       return state;
@@ -88,7 +92,7 @@ export function summarise(facts: readonly VtFact[]): WordSummary {
       out.lastLearnedAt = f.at;
       out.lastLearnedDate = f.date;
     }
-    if (f.kind === "learn_learned" || f.kind === "learn_exposure") out.learnCards++;
+    if (f.kind === "learn_learned" || f.kind === "learn_exposure" || f.kind === "review_confirmed" || f.kind === "review_unconfirmed") out.learnCards++;
     if (f.kind === "review_good" && (state === "awaiting_verification" || state === "verified")) out.checksPassed++;
     if (f.kind === "review_again" && (state === "awaiting_verification" || state === "verified")) {
       out.checksFailed++;

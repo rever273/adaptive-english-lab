@@ -94,40 +94,54 @@ function KeyInsights({ data }: { data: Data['keyInsights'] }) {
     return (
         <div className="card key-insights">
             <h4 className="chart-title">Letter pairs to practise</h4>
-            {data.typicalMs !== null && <p className="muted small">Typical gap: {data.typicalMs} ms</p>}
-            <div className="table-wrap">
-                <table className="data-table small">
-                    <thead>
-                        <tr>
-                            <th>Kind</th>
-                            <th>Letter pair</th>
-                            <th>Result</th>
-                            <th>Samples</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {data.slowPairs.map((p) => (
-                            <tr key={`slow-${p.pair}`}>
-                                <td>Slowest</td>
-                                <td>
-                                    <code>{p.pair}</code>
-                                </td>
-                                <td>{p.meanMs} ms</td>
-                                <td>{p.count}</td>
-                            </tr>
-                        ))}
-                        {data.errorPairs.map((p) => (
-                            <tr key={`error-${p.pair}`}>
-                                <td>Most mistyped</td>
-                                <td>
-                                    <code>{p.pair}</code>
-                                </td>
-                                <td>{Math.round(p.errorRate * 100)}% wrong</td>
-                                <td>{p.count}</td>
-                            </tr>
-                        ))}
-                    </tbody>
-                </table>
+            {data.typicalMs !== null && <p className="muted small">Typical gap: {Math.round(data.typicalMs)} ms. Top 5 shown, scroll for up to 20.</p>}
+            <div className="key-insights-cols">
+                <div>
+                    <h5 className="key-insights-sub">Slowest</h5>
+                    <div className="table-wrap pairs-scroll">
+                        <table className="data-table small">
+                            <thead>
+                                <tr>
+                                    <th>Letter pair</th>
+                                    <th>Gap</th>
+                                    <th>Samples</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {data.slowPairs.map((p) => (
+                                    <tr key={p.pair}>
+                                        <td><code>{p.pair}</code></td>
+                                        <td>{Math.round(p.meanMs)} ms</td>
+                                        <td>{p.count}</td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                <div>
+                    <h5 className="key-insights-sub">Most mistyped</h5>
+                    <div className="table-wrap pairs-scroll">
+                        <table className="data-table small">
+                            <thead>
+                                <tr>
+                                    <th>Letter pair</th>
+                                    <th>Wrong</th>
+                                    <th>Samples</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {data.errorPairs.map((p) => (
+                                    <tr key={p.pair}>
+                                        <td><code>{p.pair}</code></td>
+                                        <td>{Math.round(p.errorRate * 100)}%</td>
+                                        <td>{p.count}</td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
             </div>
             <p className="muted small">
                 About one word in ten in the next Words levels contains one of the weakest pairs. The time is the gap between two correct key presses (pauses
@@ -294,8 +308,8 @@ function ClassicAnalytics({ mode, days, toolbar }: { mode: 'words' | 'drills' | 
                 <>
                     <KeyBuilderCharts series={data.series.keyProgress ?? []} />
                     <div className="charts-grid">
-                        <LineChart title="Practice duration" points={data.series.duration} unit=" min" color="duration" />
-                        <StreakChart series={data.series.charStreak} mode={mode} />
+                        <LineChart title="Practice duration" points={compressSeries(data.series.duration)} unit=" min" color="duration" />
+                        <StreakChart series={data.series.charStreak && compressSeries(data.series.charStreak)} mode={mode} />
                     </div>
                 </>
             ) : (
@@ -406,7 +420,7 @@ function StreakChart({ series, mode }: { series: Data['series']['charStreak']; m
                         muted: point.status !== 'completed',
                         tip: [
                             fmtDay(point.at),
-                            point.value === null ? 'Not recorded' : `Longest streak: ${point.value} characters`,
+                            point.value === null ? 'Not recorded' : `Longest streak: ${Math.round(point.value)} characters`,
                             `Attempt: ${point.status}`,
                         ],
                     }))}
@@ -421,14 +435,59 @@ function StreakChart({ series, mode }: { series: Data['series']['charStreak']; m
     );
 }
 
+/** a long history is drawn as at most this many points; each one is the average of a run of consecutive attempts */
+const MAX_CHART_POINTS = 60;
+
+function chunk<T>(items: readonly T[], max: number): T[][] {
+    const size = Math.max(1, Math.ceil(items.length / max));
+    const out: T[][] = [];
+    for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+    return out;
+}
+
+/** compress duration / streak points (value may be null) into averaged points; status is "completed" when most attempts were */
+function compressSeries<P extends { at: string; value: number | null; status: string }>(points: readonly P[]): P[] {
+    if (points.length <= MAX_CHART_POINTS) return [...points];
+    return chunk(points, MAX_CHART_POINTS).map((g) => {
+        const v = g.map((p) => p.value).filter((x): x is number => x !== null);
+        return {
+            ...g[0]!,
+            value: v.length ? v.reduce((a, b) => a + b, 0) / v.length : null,
+            status: g.filter((p) => p.status === 'completed').length * 2 >= g.length ? 'completed' : 'failed',
+        };
+    });
+}
+
 /**
  * Key Builder progress, lesson by lesson, in two full-width charts that share the letters open (bars): the lesson's speed against the
  * target it was judged by, and its accuracy against the limit. A lesson that opened a new letter is the orange point: speed and
  * accuracy usually drop there, because the new key is the slowest and the least accurate one.
  */
-function KeyBuilderCharts({ series }: { series: NonNullable<Data['series']['keyProgress']> }) {
+function KeyBuilderCharts({ series: raw }: { series: NonNullable<Data['series']['keyProgress']> }) {
+    const { items: series, size } = useMemo(() => {
+        const groups = chunk(raw, MAX_CHART_POINTS);
+        const avg = (vals: (number | null)[]) => {
+            const v = vals.filter((x): x is number => x !== null);
+            return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
+        };
+        const items = groups.map((g) => ({
+            at: g[0]!.at,
+            count: g.length,
+            open: g[g.length - 1]!.open,
+            targetCpm: Math.round(avg(g.map((p) => p.targetCpm)) ?? 0),
+            wpm: Math.round((avg(g.map((p) => p.wpm)) ?? 0) * 10) / 10,
+            accuracy: (() => {
+                const a = avg(g.map((p) => p.accuracy));
+                return a === null ? null : Math.round(a * 10) / 10;
+            })(),
+            accuracyLimit: g[g.length - 1]!.accuracyLimit,
+            newKeys: g.flatMap((p) => p.newKeys),
+        }));
+        return { items, size: Math.ceil(raw.length / Math.max(items.length, 1)) };
+    }, [raw]);
     if (series.length === 0)
         return <p className="muted small">No finished lessons in this period yet.</p>;
+    const merged = size > 1 ? ` Long histories are compressed: each point is the average of up to ${size} lessons.` : '';
     const opened = (p: (typeof series)[number]) => (p.newKeys.length ? [`New key: ${p.newKeys.map((k) => k.toUpperCase()).join(', ')} opened`] : []);
     return (
         <>
@@ -447,9 +506,9 @@ function KeyBuilderCharts({ series }: { series: NonNullable<Data['series']['keyP
                         line: p.wpm,
                         line2: Math.round((p.targetCpm / 5) * 10) / 10,
                         highlight: p.newKeys.length > 0,
-                        tip: [fmtDay(p.at), `Speed: ${p.wpm} WPM`, `Target: ${Math.round((p.targetCpm / 5) * 10) / 10} WPM`, `Open keys: ${p.open} / 26`, ...opened(p)],
+                        tip: [fmtDay(p.at), ...(p.count > 1 ? [`Average of ${p.count} lessons`] : []), `Speed: ${p.wpm} WPM`, `Target: ${Math.round((p.targetCpm / 5) * 10) / 10} WPM`, `Open keys: ${p.open} / 26`, ...opened(p)],
                     }))}
-                    legend="Blue line: speed of the lesson (right axis) · yellow dashed: the target it was judged by (it is set when a letter opens) · green bars: letters open (left axis) · orange point: a new letter opened, so a dip there is expected."
+                    legend={"Blue line: speed of the lesson (right axis) · yellow dashed: the target it was judged by (it is set when a letter opens) · green bars: letters open (left axis) · orange point: a new letter opened, so a dip there is expected." + merged}
                 />
             </div>
             <div>
@@ -467,9 +526,9 @@ function KeyBuilderCharts({ series }: { series: NonNullable<Data['series']['keyP
                         line: p.accuracy,
                         line2: p.accuracyLimit,
                         highlight: p.newKeys.length > 0,
-                        tip: [fmtDay(p.at), `Accuracy: ${p.accuracy === null ? '—' : `${p.accuracy}%`}`, `Limit per key: ${p.accuracyLimit}%`, `Open keys: ${p.open} / 26`, ...opened(p)],
+                        tip: [fmtDay(p.at), ...(p.count > 1 ? [`Average of ${p.count} lessons`] : []), `Accuracy:${p.accuracy === null ? '—' : `${p.accuracy}%`}`, `Limit per key: ${p.accuracyLimit}%`, `Open keys: ${p.open} / 26`, ...opened(p)],
                     }))}
-                    legend="Green line: accuracy of the lesson (right axis) · red dashed: the limit a key must keep (set in Settings; it applies to each key, the lesson as a whole is usually a little better) · green bars: letters open · orange point: a new letter opened."
+                    legend={"Green line: accuracy of the lesson (right axis) · red dashed: the limit a key must keep (set in Settings; it applies to each key, the lesson as a whole is usually a little better) · green bars: letters open · orange point: a new letter opened." + merged}
                 />
             </div>
         </>

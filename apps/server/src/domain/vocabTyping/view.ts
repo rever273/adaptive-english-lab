@@ -3,7 +3,7 @@ import type { Db } from "../../db/open.js";
 import { loadSettings } from "../sessions/policy.js";
 import { estimateNow, estimateView, loadFacts, wordFacts, type Deps } from "./data.js";
 import { gapSentence } from "./grade.js";
-import { currentCard, emptyReason, lastCheckResult } from "./learning.js";
+import { checkHintCount, currentCard, emptyReason, hintPrefix, lastCheckResult } from "./learning.js";
 import { QUEUE_DEFAULTS, type LearnPlan } from "./queue.js";
 import type { ScreeningPlan } from "./screening.js";
 import { sentenceFor } from "./sentences.js";
@@ -45,10 +45,12 @@ export function sessionState(db: Db, sessionId: string): VtSessionState {
     if (next) {
       const t = sentenceFor(db, next.sentenceId, next.word.lemma);
       const word = wordFacts(db, next.word.lemma);
-      card =
-        next.kind === "check"
-          ? { kind: "check", cardIndex: next.cardIndex, gapped: gapSentence(t.text, t.start, t.length), textRu: t.textRu, pos: word.pos }
-          : { kind: "learn", cardIndex: next.cardIndex, word, sentence: { id: t.id, text: t.text, textRu: t.textRu, targetStart: t.start, targetLength: t.length, seenBefore: next.seenBefore }, show: next.show, maxShows: plan.params.maxShows };
+      if (next.kind === "check") {
+        const hint = hintPrefix(t.surface, checkHintCount(db, sessionId, next));
+        card = { kind: "check", cardIndex: next.cardIndex, gapped: gapSentence(t.text, t.start, t.length), textRu: t.textRu, pos: word.pos, ...(hint ? { hint } : {}) };
+      } else {
+        card = { kind: "learn", cardIndex: next.cardIndex, word, sentence: { id: t.id, text: t.text, textRu: t.textRu, targetStart: t.start, targetLength: t.length, seenBefore: next.seenBefore }, show: next.show, maxShows: plan.params.maxShows, ...(next.confirmation ? { confirmation: true } : {}) };
+      }
     }
   }
   return {

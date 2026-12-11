@@ -426,6 +426,30 @@ kbd {
     margin: 0 0 0 0.5rem;
     font-size: 0.8rem;
 }
+/* every practice of the day done: a warmer gold-and-rose card with a gentle pop */
+.daily-goal-notice.daily-goal-all {
+    border-color: #f5b942;
+    background: linear-gradient(135deg, #3a2a14 0%, #3b1f33 100%);
+    color: #fff2d6;
+    box-shadow: 0 10px 34px rgb(245 185 66 / 28%), 0 10px 30px rgb(0 0 0 / 45%);
+    animation: daily-goal-pop 0.55s cubic-bezier(0.2, 1.4, 0.4, 1);
+}
+.daily-goal-notice.daily-goal-all .pi {
+    color: #ffd166;
+}
+.daily-goal-notice.daily-goal-all strong {
+    font-size: 1.05rem;
+}
+.daily-goal-notice.daily-goal-all small {
+    color: #f0cfa0;
+}
+@keyframes daily-goal-pop {
+    from { transform: translateY(1rem) scale(0.9); opacity: 0; }
+    to { transform: none; opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .daily-goal-notice.daily-goal-all { animation: none; }
+}
 .word-panel {
     position: fixed;
     left: 1rem;
@@ -1497,6 +1521,20 @@ button.letter-hint-tile:hover {
     grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
     gap: 1rem;
 }
+.key-insights-sub {
+    margin: 0.3rem 0 0.2rem;
+    font-size: 0.85rem;
+}
+/* five rows are visible, the rest (up to 20) scrolls; the header stays */
+.pairs-scroll {
+    max-height: 11.5rem;
+    overflow-y: auto;
+}
+.pairs-scroll thead th {
+    position: sticky;
+    top: 0;
+    background: var(--surface);
+}
 .key-insights ul {
     margin: 0.2rem 0;
     padding-left: 1.1rem;
@@ -1933,6 +1971,8 @@ button.letter-hint-tile:hover {
     margin: 0.8rem 0;
     max-width: 100%;
     overflow-x: auto;
+    /* room for the focus outline of the outer keys, which the scroll box would clip */
+    padding: 5px;
 }
 .keys-heatmap-row {
     display: flex;
@@ -1945,6 +1985,37 @@ button.letter-hint-tile:hover {
     height: 3.1rem;
     font-size: 1.25rem;
     cursor: pointer;
+}
+/* Key Builder keys in opening order: one row whatever the width; the keys shrink with it */
+.keys-chips.keys-chips-row {
+    display: grid;
+    grid-template-columns: repeat(var(--n, 26), minmax(0, 3.1rem));
+    justify-content: space-between;
+    gap: 0.15rem;
+    container-type: inline-size;
+    padding: 4px 3px;
+}
+.keys-chips-row .keys-chip-cell {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    min-width: 0;
+}
+.keys-chips-row .keys-chip.keys-heat-key {
+    min-width: 0;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 1 / 1.1;
+    padding: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: default;
+    font-size: clamp(0.5rem, 3.4cqw, 1.25rem);
+}
+.keys-chips-row .keys-chip-num {
+    text-align: center;
+    font-size: clamp(0.4rem, 2.2cqw, 0.7rem);
 }
 .keys-chip.keys-heat-key:disabled {
     cursor: default;
@@ -1973,7 +2044,8 @@ button.letter-hint-tile:hover {
     display: flex;
     flex-direction: column;
     gap: 2px;
-    min-width: 18rem;
+    width: max-content;
+    min-width: 100%;
 }
 .keys-progress-row {
     display: flex;
@@ -1990,7 +2062,7 @@ button.letter-hint-tile:hover {
 }
 .keys-progress-cell {
     flex: 1 1 0;
-    min-width: 0.55rem;
+    min-width: 0.9rem;
     height: 0.95rem;
     border-radius: 2px;
 }

@@ -3,7 +3,7 @@ import { z } from "zod";
 import { VT_WORD_FILTERS, VtActivityRequestSchema, VtCompleteRequestSchema, VtEventRequestSchema, VtFlagRequestSchema, VtReviewRequestSchema, VtStartRequestSchema } from "@english-lab/contracts";
 import type { Db } from "../db/open.js";
 import { buildAnalytics } from "../domain/vocabTyping/analytics.js";
-import { flagCard, recordCheck, recordLearn, startLearning } from "../domain/vocabTyping/learning.js";
+import { flagCard, recordCheck, recordLearn, requestCheckHint, startLearning } from "../domain/vocabTyping/learning.js";
 import { buildOverview, listWords, restoreWord } from "../domain/vocabTyping/overview.js";
 import { completeSession, loadSession, recordActivity, recordScreening, startScreening } from "../domain/vocabTyping/sessions.js";
 import { emptyLearningState, sessionState } from "../domain/vocabTyping/view.js";
@@ -47,6 +47,11 @@ export function registerVocabTypingRoutes(app: FastifyInstance, db: Db, deps: { 
 
   app.post<{ Params: { id: string } }>("/api/v1/typing/vocab/sessions/:id/flag", idParams, async (req) => {
     flagCard(db, deps, req.params.id, parse(VtFlagRequestSchema, req.body));
+    return sessionState(db, req.params.id);
+  });
+
+  app.post<{ Params: { id: string } }>("/api/v1/typing/vocab/sessions/:id/hint", idParams, async (req) => {
+    requestCheckHint(db, deps, req.params.id, parse(VtFlagRequestSchema, req.body));
     return sessionState(db, req.params.id);
   });
 

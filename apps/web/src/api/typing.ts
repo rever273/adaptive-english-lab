@@ -48,9 +48,9 @@ export const fetchTypingRecall = (sessionId: string) => send("GET", `/api/v1/typ
 export const saveTypingRecall = (sessionId: string, results: Array<{ entryId: string; correctKeys: number; wrongKeys: number; hints: number; revealed: boolean }>) => send("POST", `/api/v1/typing/sessions/${encodeURIComponent(sessionId)}/recall`, typed<{ points: number; results: Array<{ entryId: string; lemma: string; points: number }> }>(), { results });
 /** Books: a sentence read aloud by a Piper voice (made on the spot, kept only in a temporary cache); resolves to the WAV */
 
-export async function fetchBookSpeech(body: { text: string; sessionId: string; paragraph: number } | { text: string }): Promise<Blob> {
-  if (!csrfState.token) csrfState.token = SessionBootstrapSchema.parse(await (await fetch("/api/v1/session", { headers: { Accept: "application/json" } })).json()).csrfToken;
-  const res = await fetch("sessionId" in body ? "/api/v1/typing/books/speech" : "/api/v1/practice/speech", { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfState.token ?? "" }, body: JSON.stringify(body) });
+export async function fetchBookSpeech(body: { text: string; sessionId: string; paragraph: number } | { text: string }, signal?: AbortSignal): Promise<Blob> {
+  if (!csrfState.token) csrfState.token = SessionBootstrapSchema.parse(await (await fetch("/api/v1/session", { headers: { Accept: "application/json" }, signal: signal ?? null })).json()).csrfToken;
+  const res = await fetch("sessionId" in body ? "/api/v1/typing/books/speech" : "/api/v1/practice/speech", { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfState.token ?? "" }, body: JSON.stringify(body), signal: signal ?? null });
   if (!res.ok) {
     if (res.status === 403) csrfState.token = null;
     const json = (await res.json().catch(() => null)) as { error?: { message?: string }; data?: { error?: { message?: string } } } | null;

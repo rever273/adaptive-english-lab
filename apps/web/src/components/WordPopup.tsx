@@ -7,6 +7,13 @@ const LETTER = /[\p{L}'’-]/u;
 const PHRASE = /^[A-Za-z][A-Za-z'’-]*(?: [A-Za-z][A-Za-z'’-]*){0,2}$/;
 const IGNORE = ".word-panel, input, textarea, select, [contenteditable=true], [data-no-word]";
 
+/** pulls both ends of a selection in past spaces and punctuation, so "and " is just "and" and is not grown into the word after the space */
+function trimEnds(s: string, a: number, b: number): [number, number] {
+  while (a < b && !LETTER.test(s[a]!)) a++;
+  while (b > a && !LETTER.test(s[b - 1]!)) b--;
+  return [a, b];
+}
+
 /** the selection grown to whole words when it starts or ends inside a word ("sen" -> "sentence") */
 function wholeWords(sel: Selection): string {
   const text = sel.toString();
@@ -14,8 +21,8 @@ function wholeWords(sel: Selection): string {
   const r = sel.getRangeAt(0);
   if (r.startContainer !== r.endContainer || r.startContainer.nodeType !== Node.TEXT_NODE) return text;
   const s = r.startContainer.textContent ?? "";
-  let a = r.startOffset;
-  let b = r.endOffset;
+  let [a, b] = trimEnds(s, r.startOffset, r.endOffset);
+  if (a === b) return text;
   while (a > 0 && LETTER.test(s[a - 1]!)) a--;
   while (b < s.length && LETTER.test(s[b]!)) b++;
   return s.slice(a, b);
@@ -27,8 +34,8 @@ const elementOf = (n: Node | null): Element | null => (n?.nodeType === Node.ELEM
 export function readWordSelection(): { text: string; slotId?: string } | null {
   const input = document.activeElement;
   if (input instanceof HTMLTextAreaElement && input.hasAttribute("data-word-selection")) {
-    let a = input.selectionStart;
-    let b = input.selectionEnd;
+    if (input.selectionStart === input.selectionEnd) return null;
+    let [a, b] = trimEnds(input.value, input.selectionStart, input.selectionEnd);
     if (a === b) return null;
     while (a > 0 && LETTER.test(input.value[a - 1]!)) a--;
     while (b < input.value.length && LETTER.test(input.value[b]!)) b++;

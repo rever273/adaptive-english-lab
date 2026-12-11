@@ -1,4 +1,4 @@
-import { useMemo, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import type { TypingKeyboardAnalytics } from "../api";
 import { Chart } from "../components/Chart";
 
@@ -50,6 +50,12 @@ function ProgressHeatmap({ grid, letters, goalCpm }: { grid: TypingKeyboardAnaly
   const [metric, setMetric] = useState<"errors" | "speed">("errors");
   const cells = useMemo(() => grid.map((s) => new Map(s.keys.map((k) => [k.letter, k]))), [grid]);
   const used = letters.filter((l) => cells.some((c) => c.has(l)));
+  const scroller = useRef<HTMLDivElement>(null);
+  // open at the newest sessions; the older ones are a scroll back
+  useEffect(() => {
+    const el = scroller.current;
+    if (el) el.scrollLeft = el.scrollWidth;
+  }, [grid.length, used.length]);
   if (grid.length === 0 || used.length === 0) return null;
   return (
     <div className="keys-progress">
@@ -58,7 +64,7 @@ function ProgressHeatmap({ grid, letters, goalCpm }: { grid: TypingKeyboardAnaly
         <button type="button" className={`btn${metric === "errors" ? " btn-primary" : ""}`} aria-pressed={metric === "errors"} onClick={() => setMetric("errors")}>Wrong presses</button>
         <button type="button" className={`btn${metric === "speed" ? " btn-primary" : ""}`} aria-pressed={metric === "speed"} onClick={() => setMetric("speed")}>Speed</button>
       </div>
-      <div className="keys-progress-scroll">
+      <div className="keys-progress-scroll" ref={scroller}>
         <div className="keys-progress-grid" role="img" aria-label={`Heatmap of ${used.length} keys over ${grid.length} sessions`}>
           {used.map((l) => (
             <div key={l} className="keys-progress-row">
@@ -79,7 +85,7 @@ function ProgressHeatmap({ grid, letters, goalCpm }: { grid: TypingKeyboardAnaly
       </div>
       <p className="muted small">
         {metric === "errors" ? `Green: no wrong presses of the key in that session; red: ${Math.round(RED_ERROR_SHARE * 100)}% or more of its presses were wrong.` : `Red: half the goal speed or slower; green: the goal of ${Math.round(goalCpm / 5)} WPM (${goalCpm} CPM) reached.`} Grey: the key
-        was not timed or not pressed. Last {grid.length} sessions.
+        was not timed or not pressed. Last {grid.length} sessions (up to 300); scroll left for the older ones.
       </p>
     </div>
   );
@@ -113,10 +119,11 @@ export function KeyboardSection({ data }: { data: TypingKeyboardAnalytics; mode?
             ) : (
               <Chart
                 ariaLabel={`Speed of key ${key.letter} per session`}
+                zone={{ from: goal, color: "#51b788", label: "Goal" }}
                 bars={{ color: "#9aa4b8", format: (v) => `${Math.round(v)} CPM`, max: Math.max(goal, ...key.curve.map((p) => p.cpm)) * 1.1 }}
                 line={{ color: "#6ab7ff", format: (v) => `${Math.round(v)} CPM`, max: Math.max(goal, ...key.curve.map((p) => p.cpm)) * 1.1 }}
                 points={key.curve.map((p, i) => ({ key: `${p.at}-${i}`, label: fmtDay(p.at), bar: p.cpm, line: p.smoothed, tip: [fmtDay(p.at), `This session: ${p.cpm} CPM`, `Smoothed: ${p.smoothed} CPM`, `Goal: ${goal} CPM`] }))}
-                legend={`Grey: the key's speed in each session · blue: smoothed (what opens keys and sets the focus). Goal ${goal} CPM. Last 60 sessions.`}
+                legend={`Grey: the key's speed in each session · blue: smoothed (what opens keys and sets the focus). green zone behind the bars: the goal of ${goal} CPM and above. Last 60 sessions.`}
               />
             )}
           </div>

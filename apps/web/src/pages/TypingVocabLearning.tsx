@@ -8,8 +8,10 @@ import { createTyper, keyStatsOf, mergePairs, typeKey, typingFacts, type KeyPair
 import { useVocabTypingActivity } from "../vocabTypingActivity";
 import { CYRILLIC, LAYOUT_HINT, Toast, useToast } from "./typingShared";
 import { Stat, TypedText, VT_TIPS, errorText, fmtDuration, speakSentence, speakWord, useEventId, useTypingSounds } from "./vocabTypingShared";
+import { stopVocabSpeech } from "./vocabTypingSpeech";
 
 const FLAG_KEY = "F8";
+const BLANK_HINT_KEY = "F6";
 const OUTCOME_TEXT: Record<VtCheckResult["outcome"], string> = {
   correct: "Correct",
   form_match: "Right word, another form",
@@ -33,10 +35,9 @@ export function VocabLearning({ sessionId, tabId, initial, onNext, onDone, onDai
   const sound = useTypingSounds();
   const card = st.card;
   const cardKey = card ? `${sessionId}:${card.cardIndex}:${card.kind === "learn" ? card.sentence.id : card.kind}` : "";
-  const cardKeyRef = useRef("");
-  cardKeyRef.current = cardKey;
   const eventId = useEventId(cardKey);
   const flagId = useEventId(`${cardKey}:flag`);
+  const hintId = useEventId(`${cardKey}:hint:${card?.kind === "check" ? card.hint ?? "" : ""}`);
   const pending = st.lastCheck !== null && st.lastCheck.cardIndex > acked ? st.lastCheck : null;
   const active = sessionId !== "" && !st.finished;
   useVocabTypingActivity(sessionId || null, tabId, active);
@@ -49,28 +50,19 @@ export function VocabLearning({ sessionId, tabId, initial, onNext, onDone, onDai
   // a new card: a fresh sentence to type (learning) or an empty answer (check)
   useEffect(() => {
     setAnswer("");
-    if (card?.kind === "learn") {
-      setTyper(createTyper(card.sentence.text));
-      // the word, then straight away its sentence (no need to finish typing first); a card left meanwhile stays quiet
-      const key = cardKey;
-      void (async () => {
-        if (st.settings.speakWord) await speakWord(card.word.lemma);
-        if (st.settings.speakSentence && cardKeyRef.current === key) await speakSentence(card.sentence.text);
-      })();
-    } else setTyper(null);
+    setTyper(card?.kind === "learn" ? createTyper(card.sentence.text.replace(/\s*\.+\s*$/, "")) : null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cardKey]);
 
-  // after a check the answer is shown, and its audio plays
-  const pendingKey = pending ? `${pending.cardIndex}` : "";
+  const visibleLearn = active && !pending && card?.kind === "learn" ? card : null;
+  const spokenText = st.settings.speakSentence ? visibleLearn?.sentence.text : undefined;
+  const spokenWord = st.settings.speakWord ? visibleLearn?.word.lemma : undefined;
   useEffect(() => {
-    if (!pending) return;
-    void (async () => {
-      if (st.settings.speakWord) await speakWord(pending.lemma);
-      if (st.settings.speakSentence) await speakSentence(pending.sentence);
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingKey]);
+    if (!visibleLearn) return;
+    if (spokenText) void speakSentence(spokenText, spokenWord);
+    else if (spokenWord) void speakWord(spokenWord);
+    return stopVocabSpeech;
+  }, [visibleLearn, spokenText, spokenWord]);
 
   const apply = async (next: VtSessionState): Promise<void> => {
     if (next.finished && next.status === "active") {
@@ -105,6 +97,7 @@ export function VocabLearning({ sessionId, tabId, initial, onNext, onDone, onDai
   const decide = (kind: "learn_exposure" | "learn_learned") => {
     const t = typerRef.current;
     if (!card || card.kind !== "learn" || !t?.done) return;
+    stopVocabSpeech();
     void run(async () => {
       const next = await api.sendVocabEvent(sessionId, { clientEventId: eventId(), tabId, kind, cardIndex: card.cardIndex, typing: typingFacts(t) });
       pairs.current = mergePairs(pairs.current, t.pairs);
@@ -116,13 +109,18 @@ export function VocabLearning({ sessionId, tabId, initial, onNext, onDone, onDai
     if (text !== null && text.trim() === "") return;
     void run(() => api.sendVocabReview(sessionId, { clientEventId: eventId(), tabId, cardIndex: card.cardIndex, text }));
   };
+  const hint = () => {
+    if (card?.kind !== "check") return;
+    void run(() => api.requestVocabHint(sessionId, { clientEventId: hintId(), tabId, cardIndex: card.cardIndex }));
+  };
   const flag = () => {
     if (!card || card.kind === "screen") return;
+    stopVocabSpeech();
     void run(() => api.flagVocabSentence(sessionId, { clientEventId: flagId(), tabId, cardIndex: card.cardIndex }));
   };
 
   useKeys((e) => {
-    if (!active || e.isComposing) return;
+    if (e.isComposing) return;
     if (pending) {
       if (e.key === "Enter" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !(e.target instanceof HTMLElement && e.target.closest("button, a"))) {
         e.preventDefault();
@@ -130,16 +128,16 @@ export function VocabLearning({ sessionId, tabId, initial, onNext, onDone, onDai
       }
       return;
     }
-    if (!card) return;
+    if (!active || !card) return;
     if (e.key === FLAG_KEY && !e.repeat) {
       e.preventDefault();
       flag();
       return;
     }
     if (card.kind === "check") {
-      if (e.key === HOTKEYS.showAnswer && !e.repeat) {
+      if (e.key === BLANK_HINT_KEY && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        submit(null);
+        if (!e.repeat) hint();
       }
       return;
     }
@@ -178,15 +176,15 @@ export function VocabLearning({ sessionId, tabId, initial, onNext, onDone, onDai
 
   const showResult = st.finished || st.empty !== null;
   // Enter goes on with the next session; with nothing left to learn it goes back to Typing
-  useEnterContinue(showResult ? (st.empty ? onDone : onNext) : null);
+  useEnterContinue(showResult && !pending ? (st.empty ? onDone : onNext) : null);
+  if (pending) return <CheckFeedback result={pending} onContinue={() => setAcked(pending.cardIndex)} />;
   if (showResult) return <><DailyGoalCheck mode="vocabTyping" /><LearningResult state={st} onNext={onNext} onDone={onDone} {...(onDailyDone ? { onDailyDone } : {})} /></>;
 
-  if (pending) return <CheckFeedback result={pending} onContinue={() => setAcked(pending.cardIndex)} />;
   return (
     <div className="card vt-card gc-enter" key={cardKey} data-testid="vocab-learning">
       <p className="muted small vt-progress">Card {st.progress.done + 1} of up to {st.progress.total}</p>
       {card?.kind === "learn" && typer && <LearnBody card={card} typer={typer} onLearned={() => decide("learn_learned")} onStill={() => decide("learn_exposure")} onFlag={flag} />}
-      {card?.kind === "check" && <CheckBody card={card} answer={answer} setAnswer={setAnswer} onSubmit={() => submit(answer)} onReveal={() => submit(null)} onFlag={flag} />}
+      {card?.kind === "check" && <CheckBody card={card} answer={answer} setAnswer={setAnswer} onSubmit={() => submit(answer)} onHint={hint} onReveal={() => submit(null)} onFlag={flag} />}
       {error && <p className="notice notice-warning small" role="alert">{error}</p>}
       {layoutNotice && <Toast text={LAYOUT_HINT} />}
       <p className="actions"><button type="button" className="btn" onClick={onDone}>Back to Typing</button></p>
@@ -199,12 +197,18 @@ function LearnBody({ card, typer, onLearned, onStill, onFlag }: { card: VtLearnC
   return (
     <>
       <TypedText typer={typer} mark={{ start: card.sentence.targetStart, length: card.sentence.targetLength }} />
-      <p className="vt-sentence-ru" data-testid="vocab-sentence-ru">{card.sentence.textRu}</p>
-      <p className="vt-meta muted"><strong>{card.word.lemma}</strong>{card.word.transcription ? ` ${card.word.transcription}` : ""}{card.word.pos ? ` · ${card.word.pos}` : ""} — {card.word.translationRu}</p>
+      {card.confirmation ? (
+        <p className="vt-sentence-ru">Do you remember what the highlighted word means?</p>
+      ) : (
+        <>
+          <p className="vt-sentence-ru" data-testid="vocab-sentence-ru">{card.sentence.textRu}</p>
+          <p className="vt-meta muted"><strong>{card.word.lemma}</strong>{card.word.transcription ? ` ${card.word.transcription}` : ""}{card.word.pos ? ` · ${card.word.pos}` : ""} — {card.word.translationRu}</p>
+        </>
+      )}
       {card.sentence.seenBefore && <p className="muted vt-seen">Seen before: this sentence is a repeat, not new evidence.</p>}
       {card.show > 1 && <p className="muted vt-seen">Showing {card.show} of {card.maxShows} for this word today.</p>}
       <div className="vt-actions">
-        <button type="button" className="btn btn-primary has-kbd" disabled={!done} onClick={onLearned} data-testid="vocab-learned">Learned <Kbd k="Tab" /></button>
+        <button type="button" className="btn btn-primary has-kbd" disabled={!done} onClick={onLearned} data-testid="vocab-learned">{card.confirmation ? "I remember it" : "Learned"} <Kbd k="Tab" /></button>
         <button type="button" className="btn btn-primary has-kbd" disabled={!done} onClick={onStill} data-testid="vocab-still">Still learning <Kbd k="Enter" /></button>
         <button type="button" className="btn has-kbd" onClick={() => void speakSentence(card.sentence.text)}>Listen <Kbd k={HOTKEYS.listen} /></button>
         <button type="button" className="btn has-kbd" onClick={onFlag} title="Hide this sentence for this word" data-testid="vocab-bad-example">Bad example <Kbd k={FLAG_KEY} /></button>
@@ -215,20 +219,22 @@ function LearnBody({ card, typer, onLearned, onStill, onFlag }: { card: VtLearnC
   );
 }
 
-function CheckBody({ card, answer, setAnswer, onSubmit, onReveal, onFlag }: { card: VtCheckCard; answer: string; setAnswer: (v: string) => void; onSubmit: () => void; onReveal: () => void; onFlag: () => void }) {
+function CheckBody({ card, answer, setAnswer, onSubmit, onHint, onReveal, onFlag }: { card: VtCheckCard; answer: string; setAnswer: (v: string) => void; onSubmit: () => void; onHint: () => void; onReveal: () => void; onFlag: () => void }) {
   const [before, after] = card.gapped.split("____");
+  const input = useRef<HTMLInputElement>(null);
   return (
     <>
       <p className="muted small">Type the missing word.</p>
-      <p className="vt-gapped" data-testid="vocab-gapped">{before}<span className="vt-gap">&nbsp;</span>{after}</p>
+      <p className="vt-gapped" data-testid="vocab-gapped">{before}<span className="vt-gap" aria-live="polite">{card.hint || "\u00a0"}</span>{after}</p>
       <p className="vt-sentence-ru">{card.textRu}</p>
       {card.pos && <p className="muted small">Part of speech: {card.pos}</p>}
       <form onSubmit={(e) => { e.preventDefault(); onSubmit(); }}>
-        <input className="vt-answer" value={answer} onChange={(e) => setAnswer(e.target.value)} autoFocus autoComplete="off" autoCapitalize="off" spellCheck={false} maxLength={60} aria-label="The missing word" data-testid="vocab-answer" />
+        <input ref={input} className="vt-answer" value={answer} onChange={(e) => setAnswer(e.target.value)} autoFocus autoComplete="off" autoCapitalize="off" spellCheck={false} maxLength={60} aria-label="The missing word" data-testid="vocab-answer" />
       </form>
       <div className="vt-actions">
         <button type="button" className="btn btn-primary has-kbd" disabled={answer.trim() === ""} onClick={onSubmit} data-testid="vocab-check">Check <Kbd k="Enter" /></button>
-        <button type="button" className="btn has-kbd" onClick={onReveal} data-testid="vocab-reveal">I don't know <Kbd k={HOTKEYS.showAnswer} /></button>
+        <button type="button" className="btn has-kbd" onClick={() => { onHint(); input.current?.focus(); }} title="Each letter reduces the available XP by 2. The answer counts as assisted." data-testid="vocab-hint">Hint <Kbd k={BLANK_HINT_KEY} /></button>
+        <button type="button" className="btn" onClick={onReveal} data-testid="vocab-reveal">I don't know</button>
         <button type="button" className="btn has-kbd" onClick={onFlag} title="Hide this sentence for this word" data-testid="vocab-bad-example">Bad example <Kbd k={FLAG_KEY} /></button>
       </div>
     </>
@@ -236,19 +242,20 @@ function CheckBody({ card, answer, setAnswer, onSubmit, onReveal, onFlag }: { ca
 }
 
 function CheckFeedback({ result, onContinue }: { result: VtCheckResult; onContinue: () => void }) {
-  const good = result.rating === "good";
+  const assisted = (result.hintCount ?? 0) > 0;
+  const good = result.rating === "good" || (assisted && ["correct", "form_match", "typo"].includes(result.outcome));
   const at = result.sentence.toLowerCase().indexOf(result.expected.toLowerCase());
   return (
     <div className="card vt-card gc-enter" data-testid="vocab-check-feedback">
       <p className={good ? "vt-verdict-ok" : "vt-verdict-bad"}>{OUTCOME_TEXT[result.outcome]}</p>
+      {assisted && <p className="muted small">Hints used: {result.hintCount}. This answer counts as assisted.</p>}
       <p className="vt-gapped">{at >= 0 ? <>{result.sentence.slice(0, at)}<strong>{result.sentence.slice(at, at + result.expected.length)}</strong>{result.sentence.slice(at + result.expected.length)}</> : result.sentence}</p>
       <p className="vt-sentence-ru">{result.textRu}</p>
       {result.answer !== null && result.outcome !== "correct" && <p className="muted small">You wrote: {result.answer}</p>}
       <p className="vt-meta muted"><strong>{result.word.lemma}</strong>{result.word.transcription ? ` ${result.word.transcription}` : ""} — {result.word.translationRu}</p>
-      {!good && <p className="muted small">The word goes back to learning; it will come up again in a sentence.</p>}
+      {result.rating === "again" && <p className="muted small">The word goes back to learning; it will come up again in a sentence.</p>}
       <div className="vt-actions">
         <button type="button" className="btn btn-primary has-kbd" onClick={onContinue} autoFocus data-testid="vocab-check-next">Next <Kbd k="Enter" /></button>
-        <button type="button" className="btn" onClick={() => void speakSentence(result.sentence)}>Listen again</button>
       </div>
     </div>
   );

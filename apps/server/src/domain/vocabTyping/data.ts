@@ -48,8 +48,10 @@ const SCREEN_KIND: Record<string, VtFactKind> = {
 /** every raw fact of every word that has any, in time order (events, cloze checks, restores by the learner) */
 export function loadFacts(db: Db): Map<string, VtFact[]> {
   const raw: RawFact[] = [];
-  for (const r of db.prepare("SELECT lemma, kind, created_at AS at, local_date AS date, COALESCE(card_index, -1) AS ord FROM vocab_typing_events").all() as Array<{ lemma: string; kind: string; at: string; date: string; ord: number }>)
-    raw.push({ lemma: r.lemma, kind: SCREEN_KIND[r.kind]!, at: r.at, date: r.date, order: r.ord });
+  for (const r of db.prepare("SELECT lemma, kind, is_confirmation AS confirmation, created_at AS at, local_date AS date, COALESCE(card_index, -1) AS ord FROM vocab_typing_events").all() as Array<{ lemma: string; kind: string; confirmation: number; at: string; date: string; ord: number }>) {
+    const kind = r.confirmation ? (r.kind === "learn_learned" ? "review_confirmed" : "review_unconfirmed") : SCREEN_KIND[r.kind]!;
+    raw.push({ lemma: r.lemma, kind, at: r.at, date: r.date, order: r.ord });
+  }
   for (const r of db.prepare("SELECT lemma, rating, created_at AS at, local_date AS date, card_index AS ord FROM vocab_typing_reviews").all() as Array<{ lemma: string; rating: string | null; at: string; date: string; ord: number }>)
     raw.push({ lemma: r.lemma, kind: r.rating === "good" ? "review_good" : r.rating === "again" ? "review_again" : "review_skipped", at: r.at, date: r.date, order: r.ord });
   for (const r of db.prepare("SELECT lemma, created_at AS at FROM vocab_typing_cleanup WHERE actor = 'learner' AND decision = 'restore'").all() as Array<{ lemma: string; at: string }>)

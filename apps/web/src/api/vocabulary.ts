@@ -31,14 +31,14 @@ export const vocabularySpeech = (sessionId: string, slotId: string, signal: Abor
 /** the word panel's pronounce button: any English word or short phrase, saved or not (ElevenLabs only when the file is not stored yet) */
 
 /** the clip only when it is already stored (no new ElevenLabs request); null otherwise */
-export const vocabularyCachedSpeech = (text: string): Promise<Blob | null> => vocabularySpeechRequest("/api/v1/vocabulary-speech/cached", text);
-export const vocabularyTextSpeech = (text: string): Promise<Blob | null> => vocabularySpeechRequest("/api/v1/vocabulary-speech/text", text);
-async function vocabularySpeechRequest(url: string, text: string): Promise<Blob | null> {
+export const vocabularyCachedSpeech = (text: string, signal?: AbortSignal): Promise<Blob | null> => vocabularySpeechRequest("/api/v1/vocabulary-speech/cached", text, signal);
+export const vocabularyTextSpeech = (text: string, signal?: AbortSignal): Promise<Blob | null> => vocabularySpeechRequest("/api/v1/vocabulary-speech/text", text, signal);
+async function vocabularySpeechRequest(url: string, text: string, signal?: AbortSignal): Promise<Blob | null> {
   if (!csrfState.token) {
-    const boot = await fetch("/api/v1/session");
+    const boot = await fetch("/api/v1/session", { signal: signal ?? null });
     csrfState.token = SessionBootstrapSchema.parse(await boot.json()).csrfToken;
   }
-  const res = await fetch(url, { method: "POST", headers: { "X-CSRF-Token": csrfState.token, "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
+  const res = await fetch(url, { method: "POST", headers: { "X-CSRF-Token": csrfState.token, "Content-Type": "application/json" }, body: JSON.stringify({ text }), signal: signal ?? null });
   if (!res.ok) {
     if (res.status === 403) csrfState.token = null;
     const error = ErrorEnvelopeSchema.safeParse(await res.json().catch(() => null));

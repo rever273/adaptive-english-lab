@@ -23,8 +23,8 @@ export interface LearningPlanResult {
 }
 
 /**
- * The plan of a new Learning session (D168): due checks first (at most `checksPerSession`), then words being learned that were met before (longest
- * ago first), then new words from the screening (most frequent first, at most `newPerSession`). Checks use up the budget before new words do.
+ * Reserve two cards per due word: confirmation in context and a possible blank.
+ * Remaining slots go to words met before, then new words from screening.
  * Words without a usable sentence are left out (they show as "No examples").
  */
 export function buildLearningPlan(db: Db, deps: Deps): LearningPlanResult | null {
@@ -37,8 +37,8 @@ export function buildLearningPlan(db: Db, deps: Deps): LearningPlanResult | null
   const oldOnly = learning.filter(met).sort((a, b) => (a.summary.lastContactAt! < b.summary.lastContactAt! ? -1 : 1));
   const freshOnly = learning.filter((w) => !met(w)).sort((a, b) => a.row.rank - b.row.rank);
   const max = s.learningCards;
-  const checks = due.slice(0, Math.min(s.checksPerSession, max));
-  let room = max - checks.length;
+  const checks = due.slice(0, Math.min(s.checksPerSession, Math.floor(max / 2)));
+  let room = max - 2 * checks.length;
   const oldTake = oldOnly.slice(0, Math.max(0, room));
   room -= oldTake.length;
   const freshTake = freshOnly.slice(0, Math.max(0, Math.min(s.newPerSession, room)));
@@ -57,10 +57,13 @@ export function buildLearningPlan(db: Db, deps: Deps): LearningPlanResult | null
 }
 
 export function learningAnswers(db: Db, sessionId: string): Answer[] {
-  const events = db.prepare("SELECT card_index AS cardIndex, lemma, sentence_id AS sentenceId, kind FROM vocab_typing_events WHERE session_id = ? AND stage = 'learning'").all(sessionId) as Array<{ cardIndex: number; lemma: string; sentenceId: string; kind: string }>;
+  const events = db.prepare("SELECT card_index AS cardIndex, lemma, sentence_id AS sentenceId, kind, is_confirmation AS confirmation FROM vocab_typing_events WHERE session_id = ? AND stage = 'learning'").all(sessionId) as Array<{ cardIndex: number; lemma: string; sentenceId: string; kind: string; confirmation: number }>;
   const reviews = db.prepare("SELECT card_index AS cardIndex, lemma, sentence_id AS sentenceId, rating FROM vocab_typing_reviews WHERE session_id = ?").all(sessionId) as Array<{ cardIndex: number; lemma: string; sentenceId: string; rating: string | null }>;
   return [
-    ...events.map<Answer>((e) => ({ cardIndex: e.cardIndex, lemma: e.lemma, sentenceId: e.sentenceId, kind: e.kind === "learn_learned" ? "learned" : "still" })),
+    ...events.map<Answer>((e) => ({
+      cardIndex: e.cardIndex, lemma: e.lemma, sentenceId: e.sentenceId,
+      kind: e.kind === "learn_learned" ? (e.confirmation ? "confirmed" : "learned") : (e.confirmation ? "unconfirmed" : "still"),
+    })),
     ...reviews.map<Answer>((r) => ({ cardIndex: r.cardIndex, lemma: r.lemma, sentenceId: r.sentenceId, kind: r.rating === "good" ? "check_pass" : r.rating === "again" ? "check_fail" : "check_skipped" })),
   ].sort((a, b) => a.cardIndex - b.cardIndex);
 }
@@ -83,11 +86,13 @@ export function startLearning(db: Db, deps: Deps, tabId: string): { sessionId: s
       const open = activeSessionId(db, "learning");
       if (open) {
         const s = loadSession(db, open);
-        if (currentCard(db, open, s.plan as LearnPlan)) {
+        const plan = s.plan as LearnPlan;
+        const pending = currentCard(db, open, plan);
+        if (pending && plan.version === LEARN_QUEUE_VERSION) {
           db.prepare("UPDATE vocab_typing_sessions SET tab_id = ? WHERE id = ?").run(tabId, open);
           return { sessionId: open, resumed: true };
         }
-        finish(db, deps, open, "completed");
+        finish(db, deps, open, pending ? "abandoned" : "completed");
       }
       const id = deps.newId();
       const seed = seedOf(id);
@@ -148,7 +153,7 @@ export function recordLearn(db: Db, deps: Deps, sessionId: string, b: LearnInput
     const now = deps.now();
     const id = deps.newId();
     const paid = db.prepare("SELECT 1 FROM vocab_typing_events WHERE session_id = ? AND lemma = ? AND sentence_id = ? AND stage = 'learning'").get(sessionId, next.word.lemma, next.sentenceId) !== undefined;
-    db.prepare("INSERT INTO vocab_typing_events(id, client_event_id, session_id, lemma, stage, kind, sentence_id, is_probe, card_index, typing_json, local_date, created_at) VALUES (?,?,?,?,'learning',?,?,0,?,?,?,?)").run(id, b.clientEventId, sessionId, next.word.lemma, b.kind, next.sentenceId, next.cardIndex, typingJson(b.typing), learningDate(now.getTime()), now.toISOString());
+    db.prepare("INSERT INTO vocab_typing_events(id, client_event_id, session_id, lemma, stage, kind, sentence_id, is_probe, card_index, typing_json, local_date, created_at, is_confirmation) VALUES (?,?,?,?,'learning',?,?,0,?,?,?,?,?)").run(id, b.clientEventId, sessionId, next.word.lemma, b.kind, next.sentenceId, next.cardIndex, typingJson(b.typing), learningDate(now.getTime()), now.toISOString(), next.confirmation ? 1 : 0);
     if (!paid) awardModeXp(db, { id: deps.newId(), source: "vocabTyping", sourceId: id, amount: XP_VOCAB_TYPING_SENTENCE, at: now.toISOString() });
   }).immediate();
 }
@@ -157,8 +162,37 @@ export interface CheckInput {
   clientEventId: string;
   tabId: string;
   cardIndex: number;
-  /** null = "I don't know" (F6) */
+  /** null = "I don't know" */
   text: string | null;
+}
+
+type HintInput = Omit<CheckInput, "text">;
+
+export function checkHintCount(db: Db, sessionId: string, next: NextCard): number {
+  return (db.prepare("SELECT COALESCE(MAX(letters), 0) AS n FROM vocab_typing_hints WHERE session_id = ? AND card_index = ? AND lemma = ? AND sentence_id = ?")
+    .get(sessionId, next.cardIndex, next.word.lemma, next.sentenceId) as { n: number }).n;
+}
+
+export const hintPrefix = (surface: string, letters: number): string => [...surface].slice(0, letters).join("");
+
+/** Record a letter before revealing it, so a retry or reload cannot erase its cost. */
+export function requestCheckHint(db: Db, deps: Deps, sessionId: string, b: HintInput): void {
+  db.transaction(() => {
+    const { next } = currentFor(db, sessionId, b.tabId, b.cardIndex);
+    if (next.kind !== "check") throw new ApiError(409, "NOT_A_CHECK", "This card is not a check");
+    const prev = db.prepare("SELECT session_id AS s, card_index AS c, lemma, sentence_id AS sentenceId FROM vocab_typing_hints WHERE client_event_id = ?")
+      .get(b.clientEventId) as { s: string; c: number; lemma: string; sentenceId: string } | undefined;
+    if (prev) {
+      if (prev.s !== sessionId || prev.c !== next.cardIndex || prev.lemma !== next.word.lemma || prev.sentenceId !== next.sentenceId)
+        throw new ApiError(409, "EVENT_ID_CONFLICT", "This event id was already used for another card");
+      return;
+    }
+    const letters = checkHintCount(db, sessionId, next) + 1;
+    const target = targetOf(db, next.sentenceId, next.word.lemma);
+    if (letters > [...target.surface].length) return;
+    db.prepare("INSERT INTO vocab_typing_hints(client_event_id, session_id, card_index, lemma, sentence_id, letters, created_at) VALUES (?,?,?,?,?,?,?)")
+      .run(b.clientEventId, sessionId, next.cardIndex, next.word.lemma, next.sentenceId, letters, deps.now().toISOString());
+  }).immediate();
 }
 
 /** one cloze check: graded by code, stored append-only with the rating the scheduler will see; XP by D172 */
@@ -175,10 +209,19 @@ export function recordCheck(db: Db, deps: Deps, sessionId: string, b: CheckInput
     if (text !== null && text.length === 0) throw new ApiError(400, "ANSWER_EMPTY", "Type the missing word, or choose I don't know");
     const t = targetOf(db, next.sentenceId, next.word.lemma);
     const g = gradeCloze(text, t.surface, formsOfLemma(db, next.word.lemma));
+    const hintCount = checkHintCount(db, sessionId, next);
+    const rating = hintCount > 0 ? "again" : g.rating;
     const now = deps.now();
     const id = deps.newId();
-    db.prepare("INSERT INTO vocab_typing_reviews(id, client_event_id, session_id, lemma, card_index, sentence_id, expected, answer_text, outcome, rating, first_answer_text, algorithm_version, local_date, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(id, b.clientEventId, sessionId, next.word.lemma, next.cardIndex, next.sentenceId, t.surface, text, g.outcome, g.rating, text, FSRS_VERSION, learningDate(now.getTime()), now.toISOString());
-    if (g.rating === "good") awardModeXp(db, { id: deps.newId(), source: "vocabTyping", sourceId: id, amount: g.outcome === "typo" ? XP_VOCAB_TYPING_CHECK_TYPO : XP_VOCAB_TYPING_CHECK, at: now.toISOString() });
+    db.prepare("INSERT INTO vocab_typing_reviews(id, client_event_id, session_id, lemma, card_index, sentence_id, expected, answer_text, outcome, rating, first_answer_text, algorithm_version, local_date, created_at, hint_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(id, b.clientEventId, sessionId, next.word.lemma, next.cardIndex, next.sentenceId, t.surface, text, g.outcome, rating, text, FSRS_VERSION, learningDate(now.getTime()), now.toISOString(), hintCount);
+    if (g.rating === "good") {
+      const baseXp = g.outcome === "typo" ? XP_VOCAB_TYPING_CHECK_TYPO : XP_VOCAB_TYPING_CHECK;
+      const amount = baseXp - 2 * hintCount;
+      if (amount > 0) awardModeXp(db, {
+        id: deps.newId(), source: "vocabTyping", sourceId: id, amount, at: now.toISOString(),
+        ...(hintCount > 0 ? { ruleVersion: "vt-check-hints-v1" } : {}),
+      });
+    }
   }).immediate();
 }
 
@@ -198,7 +241,7 @@ export function flagCard(db: Db, deps: Deps, sessionId: string, b: FlagInput): v
     if (next.kind === "check") {
       const now = deps.now();
       const t = targetOf(db, next.sentenceId, next.word.lemma);
-      db.prepare("INSERT INTO vocab_typing_reviews(id, client_event_id, session_id, lemma, card_index, sentence_id, expected, answer_text, outcome, rating, first_answer_text, algorithm_version, local_date, created_at) VALUES (?,?,?,?,?,?,?,NULL,'skipped',NULL,NULL,?,?,?)").run(deps.newId(), b.clientEventId, sessionId, next.word.lemma, next.cardIndex, next.sentenceId, t.surface, FSRS_VERSION, learningDate(now.getTime()), now.toISOString());
+      db.prepare("INSERT INTO vocab_typing_reviews(id, client_event_id, session_id, lemma, card_index, sentence_id, expected, answer_text, outcome, rating, first_answer_text, algorithm_version, local_date, created_at, hint_count) VALUES (?,?,?,?,?,?,?,NULL,'skipped',NULL,NULL,?,?,?,?)").run(deps.newId(), b.clientEventId, sessionId, next.word.lemma, next.cardIndex, next.sentenceId, t.surface, FSRS_VERSION, learningDate(now.getTime()), now.toISOString(), checkHintCount(db, sessionId, next));
     }
   }).immediate();
 }
@@ -206,13 +249,13 @@ export function flagCard(db: Db, deps: Deps, sessionId: string, b: FlagInput): v
 /** the result of the last answered card when it was a check (the page shows it before the next card) */
 export function lastCheckResult(db: Db, sessionId: string): VtCheckResult | null {
   const r = db
-    .prepare("SELECT card_index AS cardIndex, lemma, sentence_id AS sentenceId, expected, answer_text AS answer, outcome, rating FROM vocab_typing_reviews WHERE session_id = ? ORDER BY card_index DESC LIMIT 1")
-    .get(sessionId) as { cardIndex: number; lemma: string; sentenceId: string; expected: string; answer: string | null; outcome: VtCheckResult["outcome"]; rating: "good" | "again" | null } | undefined;
+    .prepare("SELECT card_index AS cardIndex, lemma, sentence_id AS sentenceId, expected, answer_text AS answer, outcome, rating, hint_count AS hintCount FROM vocab_typing_reviews WHERE session_id = ? ORDER BY card_index DESC LIMIT 1")
+    .get(sessionId) as { cardIndex: number; lemma: string; sentenceId: string; expected: string; answer: string | null; outcome: VtCheckResult["outcome"]; rating: "good" | "again" | null; hintCount: number } | undefined;
   if (!r) return null;
   const last = (db.prepare("SELECT MAX(card_index) AS n FROM (SELECT card_index FROM vocab_typing_events WHERE session_id = ? AND card_index IS NOT NULL UNION ALL SELECT card_index FROM vocab_typing_reviews WHERE session_id = ?)").get(sessionId, sessionId) as { n: number }).n;
   if (r.cardIndex !== last) return null;
   const t = targetOf(db, r.sentenceId, r.lemma);
-  return { cardIndex: r.cardIndex, outcome: r.outcome, rating: r.rating, answer: r.answer, expected: r.expected, lemma: r.lemma, sentence: t.text, sentenceId: r.sentenceId, textRu: t.textRu, word: wordFacts(db, r.lemma) };
+  return { cardIndex: r.cardIndex, outcome: r.outcome, rating: r.rating, answer: r.answer, expected: r.expected, lemma: r.lemma, sentence: t.text, sentenceId: r.sentenceId, textRu: t.textRu, word: wordFacts(db, r.lemma), hintCount: r.hintCount };
 }
 
 export { gapSentence };

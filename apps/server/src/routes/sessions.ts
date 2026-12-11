@@ -23,7 +23,7 @@ import { finishSession, summarize } from "../domain/sessions/finish.js";
 import { HEARTBEAT_SECONDS, takeLease } from "../domain/sessions/lease.js";
 import { loadBlueprint, loadSettings, type SessionDeps } from "../domain/sessions/policy.js";
 import { courseLessons } from "../domain/sessions/course.js";
-import { computeReadiness } from "../domain/sessions/readiness.js";
+import { computeReadinessMany } from "../domain/sessions/readiness.js";
 import { revealSlot } from "../domain/sessions/reveal.js";
 import { currentSessionId, getSnapshot, recentSessionId, sessionCategory, type SessionCategory } from "../domain/sessions/snapshot.js";
 import { reviewStatus } from "../domain/sessions/reviewQueue.js";
@@ -131,11 +131,12 @@ export function registerSessionRoutes(app: FastifyInstance, db: Db, deps: Sessio
   app.get("/api/v1/dashboard", async (): Promise<Dashboard> => {
     const settings = loadSettings(db);
     const rows = courseLessons(db);
+    // locked or fully played lessons cannot be started, so the costly simulation is skipped for them
+    const readiness = computeReadinessMany(db, deps, rows.filter((r) => r.unlocked && r.completed < MAX_LESSON_PLAYS).map((r) => r.id));
     const blueprints = rows
       .map((r) => {
         const bp = loadBlueprint(db, r.id);
-        // locked or fully played lessons cannot be started, so the costly simulation is skipped for them
-        const ready = r.unlocked && r.completed < MAX_LESSON_PLAYS ? computeReadiness(db, deps, r.id) : { readySessions: 0, shortage: null };
+        const ready = readiness.get(r.id) ?? { readySessions: 0, shortage: null };
         return { blueprintRevisionId: r.id, key: r.key, title: bp.policy.title, status: r.status, completed: r.completed, unlocked: r.unlocked, readySessions: ready.readySessions, shortage: ready.shortage };
       });
     return { activeSessionId: currentSessionId(db, "grammar"), taskCount: settings.values.taskCount, blueprints, banner: opts.banner ?? null, diagnostic: diagnosticStatus(db, deps), review: reviewStatus(db), heldout: heldoutStatus(db, deps) };

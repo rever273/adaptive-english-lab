@@ -15,6 +15,7 @@ export type VocabEventBody =
 export const sendVocabEvent = (id: string, body: VocabEventBody) => send("POST", session(id, "events"), typed<VtSessionState>(), body);
 export const sendVocabReview = (id: string, body: { clientEventId: string; tabId: string; cardIndex: number; text: string | null }) => send("POST", session(id, "reviews"), typed<VtSessionState>(), body);
 export const flagVocabSentence = (id: string, body: { clientEventId: string; tabId: string; cardIndex: number }) => send("POST", session(id, "flag"), typed<VtSessionState>(), body);
+export const requestVocabHint = (id: string, body: { clientEventId: string; tabId: string; cardIndex: number }) => send("POST", session(id, "hint"), typed<VtSessionState>(), body);
 export const completeVocabSession = (id: string, body: { tabId: string; keyStats?: Array<{ pair: string; count: number; totalMs: number; errors: number }> }) => send("POST", session(id, "complete"), typed<VtSessionState>(), body);
 export const recordVocabActivity = (id: string, body: { id: string; tabId: string; startMs: number; endMs: number }) => send("POST", session(id, "activity"), typed<{ recorded: boolean }>(), body);
 export const fetchVocabTypingAnalytics = (days: number) => send("GET", `${base}/analytics?days=${days}`, typed<VtAnalytics>());

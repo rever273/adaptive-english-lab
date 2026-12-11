@@ -17,7 +17,7 @@ const FALLBACK_ORDER = "etaoinshrdlcumwfgypbvkjxqz".split("");
 /** points of a key's learning curve sent to the client */
 const CURVE_POINTS = 60;
 /** sessions shown in the progress heatmap */
-const GRID_SESSIONS = 60;
+const GRID_SESSIONS = 300;
 
 interface Session {
   at: number;
